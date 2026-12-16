@@ -7,7 +7,7 @@
     <Nullable>enable</Nullable>
     <ApplicationIcon>Bloom.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>0.2.1</Version>
+    <Version>0.2.2</Version>
     <Description>Bloom — локальный конвертер</Description>
     <!-- WPF initializes DPI awareness through its manifest. Forms only hosts the tray icon. -->
     <NoWarn>$(NoWarn);WFO0003</NoWarn>

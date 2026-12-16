@@ -8,18 +8,22 @@ using System.Windows.Threading;
 
 namespace Bloom;
 
+internal readonly record struct SettingsView(Rect Bounds, bool Maximized, int Preview);
+
 internal partial class SettingsWindow : Window
 {
     private readonly App app;
     private bool syncing;
     private bool recording;
     private bool leaving, minimized;
+    private bool releasing;
+    internal SettingsView View { get; private set; }
     private WindowState restoreTo = WindowState.Normal;
     private int transitionId;
     internal bool Recording => recording;
     private readonly DispatcherTimer saveDelay = new() { Interval = TimeSpan.FromMilliseconds(240) };
 
-    public SettingsWindow(App app)
+    public SettingsWindow(App app, SettingsView? previous = null)
     {
         this.app = app;
         syncing = true;
@@ -27,10 +31,23 @@ internal partial class SettingsWindow : Window
         Height = Math.Min(Height, SystemParameters.WorkArea.Height);
         Width = Math.Min(Width, SystemParameters.WorkArea.Width);
         saveDelay.Tick += (_, _) => SaveNow();
-        Demo.ShowMenu("Фото.jpg", true);
+        if (previous is { } view)
+        {
+            if (!view.Bounds.IsEmpty && view.Bounds.Top + 48 >= SystemParameters.VirtualScreenTop &&
+                view.Bounds.Top + 48 < SystemParameters.VirtualScreenTop + SystemParameters.VirtualScreenHeight &&
+                view.Bounds.Left + Width > SystemParameters.VirtualScreenLeft + 100 &&
+                view.Bounds.Left < SystemParameters.VirtualScreenLeft + SystemParameters.VirtualScreenWidth - 100)
+            {
+                WindowStartupLocation = WindowStartupLocation.Manual;
+                Left = view.Bounds.Left;
+                Top = view.Bounds.Top;
+            }
+            if (view.Maximized) WindowState = WindowState.Maximized;
+            if (view.Preview == 1) PreviewProgress.IsChecked = true;
+            if (view.Preview == 2) PreviewDone.IsChecked = true;
+        }
+        RefreshPreview();
         Sync();
-        // The global shortcut needs a handle before Show(), even in --tray mode.
-        // At that point the visual tree may not have a PresentationSource yet.
         SourceInitialized += (_, _) =>
             HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)!.AddHook(SystemCommand);
         StateChanged += (_, _) =>
@@ -48,11 +65,13 @@ internal partial class SettingsWindow : Window
             }
         };
         Closing += (_, e) => {
-            if (app.Exiting) return;
+            if (app.Exiting || releasing) return;
             e.Cancel = true;
             SaveNow();
             AnimateWindow(false, toTray:true);
         };
+        Deactivated += (_, _) => EndDrag();
+        Closed += (_, _) => { EndDrag(); saveDelay.Stop(); };
     }
 
     internal void Present()
@@ -79,6 +98,7 @@ internal partial class SettingsWindow : Window
     private void AnimateWindow(bool opening, bool toTray = false)
     {
         if (!opening && (leaving || !IsVisible)) return;
+        if (!opening) EndDrag();
         int id = ++transitionId;
         bool reversing = leaving;
         leaving = !opening;
@@ -92,13 +112,22 @@ internal partial class SettingsWindow : Window
         void Complete()
         {
             if (id != transitionId || app.Exiting) return;
-            if (opening) ClearAnimations();
-            else
-            {
-                if (toTray) Hide();
-                else WindowState = WindowState.Minimized;
-            }
             Floats.CacheMode = null;
+            if (!opening && toTray)
+            {
+                // Closing can still be on the stack when animations are disabled.
+                // A concurrent request to reopen cancels the queued close.
+                Dispatcher.InvokeAsync(() => {
+                    if (id != transitionId || app.Exiting) return;
+                    View = new(RestoreBounds, restoreTo == WindowState.Maximized,
+                        PreviewProgress.IsChecked == true ? 1 : PreviewDone.IsChecked == true ? 2 : 0);
+                    releasing = true;
+                    Close();
+                });
+                return;
+            }
+            if (opening) ClearAnimations();
+            else WindowState = WindowState.Minimized;
             leaving = false;
         }
 
@@ -132,36 +161,6 @@ internal partial class SettingsWindow : Window
 
     private void Minimize(object sender, RoutedEventArgs e) => AnimateWindow(false);
     private void HideSettings(object sender, RoutedEventArgs e) => Close();
-
-    private void DragHeader(object sender, MouseButtonEventArgs e)
-    {
-        if (e.LeftButton != MouseButtonState.Pressed) return;
-        if (e.ClickCount == 2)
-        {
-            WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
-            return;
-        }
-        bool animate = SystemParameters.ClientAreaAnimation && RenderCapability.Tier >= 0x10000;
-        // Windows moves the entire window. Only the two inner transforms animate.
-        if (animate) Shift(3, 5, 110);
-        try { DragMove(); }
-        finally { if (animate) Shift(0, 0, 160); }
-    }
-
-    private void Shift(double left, double right, int duration)
-    {
-        void Move(TranslateTransform transform, double offset)
-        {
-            var transition = new DoubleAnimation(transform.Y, offset, TimeSpan.FromMilliseconds(duration)) {
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
-                FillBehavior = FillBehavior.Stop
-            };
-            transform.Y = offset;
-            transform.BeginAnimation(TranslateTransform.YProperty, transition);
-        }
-        Move(CardsShift, left);
-        Move(PreviewShift, right);
-    }
 
     public void Sync()
     {
@@ -227,7 +226,9 @@ internal partial class SettingsWindow : Window
     }
 
     private void ResetScale(object sender, RoutedEventArgs e) => ScaleSlider.Value = 100;
-    private void ShowPreview(object sender, RoutedEventArgs e)
+    private void ShowPreview(object sender, RoutedEventArgs e) => RefreshPreview();
+
+    private void RefreshPreview()
     {
         if (PreviewMenu.IsChecked == true) Demo.ShowMenu("Фото.jpg", true);
         else if (PreviewProgress.IsChecked == true) Demo.ShowStatus(68,"JPG → PNG");

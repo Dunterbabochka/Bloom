@@ -66,8 +66,9 @@
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
-            <Border CornerRadius="19" Background="{DynamicResource Header}" BorderBrush="{DynamicResource Rim}"
-                    BorderThickness="1" Padding="20,0,14,0" MouseLeftButtonDown="DragHeader">
+            <Border x:Name="Header" CornerRadius="19" Background="{DynamicResource Header}" BorderBrush="{DynamicResource Rim}"
+                    BorderThickness="1" Padding="20,0,14,0" MouseLeftButtonDown="DragHeader"
+                    MouseMove="HeaderMove" MouseLeftButtonUp="HeaderUp" LostMouseCapture="HeaderCaptureLost">
                 <DockPanel>
                     <Button DockPanel.Dock="Right" Style="{StaticResource WindowButton}" Content="&#xE711;"
                             Click="HideSettings" ToolTip="Скрыть в трей" AutomationProperties.Name="Скрыть в трей"/>
@@ -121,7 +122,6 @@
                         <ColumnDefinition Width="53*"/>
                     </Grid.ColumnDefinitions>
                     <Grid x:Name="Cards">
-                        <Grid.RenderTransform><TranslateTransform x:Name="CardsShift"/></Grid.RenderTransform>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="98*"/><RowDefinition Height="12"/>
                             <RowDefinition Height="116*"/><RowDefinition Height="12"/>
@@ -199,7 +199,6 @@
                         </Border>
                     </Grid>
                     <Border Grid.Column="2" Style="{StaticResource Panel}" Padding="0">
-                        <Border.RenderTransform><TranslateTransform x:Name="PreviewShift"/></Border.RenderTransform>
                         <Grid>
                             <Grid.RowDefinitions><RowDefinition Height="51"/><RowDefinition/></Grid.RowDefinitions>
                             <StackPanel Orientation="Horizontal" Margin="20,0">

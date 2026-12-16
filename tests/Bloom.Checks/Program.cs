@@ -21,6 +21,11 @@ internal static class Program
     [STAThread]
     static void Main(string[] args)
     {
+        if (args is ["--drag-check"])
+        {
+            CheckDrag();
+            return;
+        }
         if (args is ["--motion-check"])
         {
             CheckMotion();
@@ -74,7 +79,7 @@ internal static class Program
         var app = new App(startShell:false);
         app.InitializeComponent();
         Palette.Apply(Appearance.Dark);
-        var window = new SettingsWindow(app) { IsEnabled = false };
+        SettingsWindow window = null!;
         bool animated = SystemParameters.ClientAreaAnimation && SystemParameters.MinimizeAnimation;
         int frames = 0;
         void Sample(object? sender, EventArgs e)
@@ -90,12 +95,14 @@ internal static class Program
             var hwnd = new System.Windows.Interop.WindowInteropHelper(window).Handle;
             return WindowFromPoint(new System.Drawing.Point((int)p.X, (int)p.Y)) == hwnd;
         }
-        CompositionTarget.Rendering += Sample;
         async Task Exercise()
         {
-            var handle = new System.Windows.Interop.WindowInteropHelper(window).EnsureHandle();
-            Check(handle != 0 && !window.IsVisible, "initialize hidden shortcut window before first show");
-            window.Present();
+            using var shell = new WindowsShell(_ => { });
+            Check(shell.Handle != 0 && app.Windows.Count == 0, "shortcut host does not create settings");
+            app.ShowSettings();
+            window = (SettingsWindow)app.MainWindow!;
+            window.IsEnabled = false;
+            CompositionTarget.Rendering += Sample;
             await Task.Delay(650);
             Check(Ready(), "settings shown");
             window.IsEnabled = true;
@@ -113,15 +120,26 @@ internal static class Program
             window.WindowState = WindowState.Normal;
             await Task.Delay(550);
             Check(Ready() && (!animated || frames > 0), $"restore ({frames} intermediate frames)");
+            var origin = window.PointToScreen(default);
+            var old = new WeakReference(window);
             window.Close();
             await Task.Delay(420);
-            Check(!window.IsVisible, "close to tray");
-            window.Present();
+            Check(!window.IsVisible && app.Windows.Count == 0 && app.MainWindow == null &&
+                shell.Handle != 0, "release the settings HWND while retaining the shortcut host");
+            app.ShowSettings();
+            window = (SettingsWindow)app.MainWindow!;
+            window.IsEnabled = false;
             await Task.Delay(420);
-            Check(Ready(), "reopen from tray");
+            Check(Ready() && (origin - window.PointToScreen(default)).Length < 2,
+                "reopen from tray at the same position");
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Check(!old.IsAlive, "previous window is collectible");
             window.Close();
             await Task.Delay(60);
-            window.Present();
+            app.ShowSettings();
+            window = (SettingsWindow)app.MainWindow!;
             await Task.Delay(420);
             Check(Ready(), "reopen during hide");
             CompositionTarget.Rendering -= Sample;
@@ -130,6 +148,55 @@ internal static class Program
         _ = run.ContinueWith(_ => app.Dispatcher.InvokeAsync(() => app.Shutdown()));
         app.Run();
         run.GetAwaiter().GetResult();
+    }
+
+    // Drag the title bar once. Observe the actual HWND, including the final
+    // mouse-up position. No synthetic mouse input or user settings writes.
+    static void CheckDrag()
+    {
+        var app = new App(startShell:false);
+        app.InitializeComponent();
+        Palette.Apply(Appearance.Dark);
+        var window = new SettingsWindow(app) { Title = "Bloom · Drag test" };
+        var moves = new System.Collections.Generic.List<Point>();
+        var dragTime = new Stopwatch();
+        int samples = 0;
+        window.Header.PreviewMouseMove += (_, _) => {
+            if (window.Header.IsMouseCaptured) samples++;
+        };
+        Point start = default, grab = default;
+        bool success = false;
+        window.Header.PreviewMouseLeftButtonDown += (_, e) => {
+            moves.Clear();
+            start = window.PointToScreen(default);
+            grab = e.GetPosition(window);
+            dragTime.Restart();
+        };
+        window.LocationChanged += (_, _) => {
+            if (start != default) moves.Add(window.PointToScreen(default));
+        };
+        window.Header.PreviewMouseLeftButtonUp += (_, e) => {
+            dragTime.Stop();
+            var expected = window.PointToScreen(e.GetPosition(window)) - (window.PointToScreen(grab) - window.PointToScreen(default));
+            window.Dispatcher.InvokeAsync(async () => {
+                await Task.Delay(150);
+                var end = window.PointToScreen(default);
+                var offset = end - start;
+                var error = (end - expected).Length;
+                Console.WriteLine($"drag delta={offset}; samples={samples}; elapsed={dragTime.Elapsed.TotalMilliseconds:F2}ms; positions={moves.Count}; release error={error:F2}px");
+                Console.WriteLine(string.Join(", ",moves));
+                success = offset.Length > 10 && (moves.Count >= 2 || !SystemParameters.ClientAreaAnimation) && error < 2 &&
+                    !window.Header.IsMouseCaptured;
+                app.Shutdown();
+            });
+        };
+        var timeout = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(90) };
+        timeout.Tick += (_,_) => app.Shutdown();
+        timeout.Start();
+        window.Present();
+        app.Run();
+        timeout.Stop();
+        Check(success, "header movement and capture release");
     }
 
     // Interactive smoke test for the actual overlay, with an isolated PNG and

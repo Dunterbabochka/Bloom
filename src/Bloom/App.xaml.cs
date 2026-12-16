@@ -4,7 +4,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
-using System.Windows.Interop;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using Forms = System.Windows.Forms;
 
@@ -17,7 +17,8 @@ public partial class App : Application
     internal Preferences Options { get; private set; } = new();
     internal bool Exiting { get; private set; }
     internal bool HasShortcut => shell?.Registered == true;
-    private SettingsWindow settings = null!;
+    private SettingsWindow? settings;
+    private SettingsView? lastView;
     private WindowsShell? shell;
     private Overlay? overlay;
     private Task<string?>? pendingHit;
@@ -26,12 +27,32 @@ public partial class App : Application
     private Forms.ContextMenuStrip? trayMenu;
     private EventWaitHandle? activate;
     private RegisteredWaitHandle? wait;
+    private readonly DispatcherTimer releaseDelay = new(DispatcherPriority.ApplicationIdle) {
+        Interval = TimeSpan.FromSeconds(3)
+    };
 
     public App() : this(startShell: true) { }
 
     internal App(bool startShell)
     {
         if (startShell) Startup += StartBloom;
+        releaseDelay.Tick += ReleaseIdleResources;
+    }
+
+    // Reclaim the discarded window and conversion buffers only once, after
+    // the UI has been closed for a while. Never trim the process working set.
+    private void ScheduleRelease()
+    {
+        if (Exiting || settings != null || overlay != null) return;
+        releaseDelay.Stop();
+        releaseDelay.Start();
+    }
+
+    private void ReleaseIdleResources(object? sender, EventArgs e)
+    {
+        releaseDelay.Stop();
+        if (Exiting || settings != null || overlay != null || pendingHit is { IsCompleted:false }) return;
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking:true, compacting:true);
     }
 
     private void StartBloom(object sender, StartupEventArgs e)
@@ -48,36 +69,43 @@ public partial class App : Application
         string? warning = null;
         try { Options = store.Load(); }
         catch (Exception ex) { warning = "Настройки не прочитаны. " + ex.Message; }
-        Palette.Apply(Options.Theme);
-        settings = new SettingsWindow(this);
-        MainWindow = settings;
-        shell = new WindowsShell(new WindowInteropHelper(settings).EnsureHandle(), Shortcut);
-        worker = new HoverWorker();
+        shell = new WindowsShell(Shortcut);
         shell.TryRegister(Options);
 
-        trayMenu = new Forms.ContextMenuStrip();
-        trayMenu.Items.Add("Настройки", null, (_, _) => ShowSettings());
-        trayMenu.Items.Add("Выбрать файл…", null, (_, _) => Dispatcher.InvokeAsync(PickFile));
-        trayMenu.Items.Add(new Forms.ToolStripSeparator());
-        trayMenu.Items.Add("Выход", null, (_, _) => ExitApp());
         using var stream = GetResourceStream(new Uri("Bloom.ico", UriKind.Relative)).Stream;
         tray = new Forms.NotifyIcon {
             Icon = new System.Drawing.Icon(stream, new System.Drawing.Size(32,32)),
-            Text = "Bloom — настройки", ContextMenuStrip = trayMenu, Visible = true
+            Text = "Bloom — настройки", Visible = true
+        };
+        tray.MouseDown += (_, args) => {
+            if (args.Button == Forms.MouseButtons.Right && trayMenu == null) CreateTrayMenu();
         };
         tray.MouseClick += (_, args) => { if (args.Button == Forms.MouseButtons.Left) ShowSettings(); };
         wait = ThreadPool.RegisterWaitForSingleObject(activate,
             (_, _) => Dispatcher.InvokeAsync(ShowSettings), null, Timeout.Infinite, false);
         SystemEvents.UserPreferenceChanged += OnUserPreference;
-        ApplyTheme();
         if (!silent) ShowSettings();
         if (warning != null) Error(warning);
         if (silent && !HasShortcut) Error("Сочетание клавиш занято. Выберите другое в настройках.");
     }
 
+    private void CreateTrayMenu()
+    {
+        trayMenu = new Forms.ContextMenuStrip();
+        trayMenu.Items.Add("Настройки", null, (_, _) => ShowSettings());
+        trayMenu.Items.Add("Выбрать файл…", null, (_, _) => Dispatcher.InvokeAsync(PickFile));
+        trayMenu.Items.Add(new Forms.ToolStripSeparator());
+        trayMenu.Items.Add("Выход", null, (_, _) => ExitApp());
+        ApplyTheme();
+        tray!.ContextMenuStrip = trayMenu;
+    }
+
     private void OnUserPreference(object sender, UserPreferenceChangedEventArgs e)
     {
-        Dispatcher.InvokeAsync(() => { if (!Exiting && Options.Theme == Appearance.System) ApplyTheme(); });
+        Dispatcher.InvokeAsync(() => {
+            if (!Exiting && Options.Theme == Appearance.System &&
+                (settings != null || overlay != null || trayMenu != null)) ApplyTheme();
+        });
     }
 
     private void ApplyTheme()
@@ -104,12 +132,24 @@ public partial class App : Application
         }
     }
 
-    private void ShowSettings()
+    internal void ShowSettings()
     {
         if (Exiting) return;
-        settings.Sync();
+        releaseDelay.Stop();
+        if (settings == null || Options.Theme == Appearance.System) ApplyTheme();
+        if (settings == null)
+        {
+            var window = new SettingsWindow(this, lastView);
+            MainWindow = settings = window;
+            window.Closed += (_, _) => {
+                lastView = window.View;
+                settings = null;
+                if (MainWindow == window) MainWindow = null;
+                ScheduleRelease();
+            };
+        }
+        else settings.Sync();
         settings.RefreshStartup();
-        if (Options.Theme == Appearance.System) ApplyTheme();
         settings.Present();
     }
 
@@ -121,14 +161,14 @@ public partial class App : Application
             if (next.Hotkey != Options.Hotkey || next.UseControl != Options.UseControl)
             {
                 Error("Эта комбинация занята. Попробуйте другую.");
-                settings.Sync();
+                settings?.Sync();
                 return;
             }
         }
         var prior = Options;
         Options = next;
         if (prior.Theme != next.Theme) ApplyTheme();
-        settings.Sync();
+        settings?.Sync();
         SavePreferences(next);
     }
 
@@ -144,7 +184,7 @@ public partial class App : Application
 
     internal void Error(string message)
     {
-        if (settings.IsVisible)
+        if (settings?.IsVisible == true)
             MessageBox.Show(settings, message, "Bloom", MessageBoxButton.OK, MessageBoxImage.Warning);
         else tray?.ShowBalloonTip(4500, "Bloom", message, Forms.ToolTipIcon.Warning);
     }
@@ -152,10 +192,11 @@ public partial class App : Application
     private async void Shortcut(System.Drawing.Point cursor)
     {
         if (overlay != null || Exiting || pendingHit is { IsCompleted: false }) return;
-        if (settings.Recording) return;
+        if (settings?.Recording == true) return;
         // The shell or a network location may answer slowly. Never stall the UI or
         // queue more probes behind a blocked provider. Discard late responses.
-        var probe = pendingHit = worker!.FindAsync(cursor);
+        worker ??= new HoverWorker();
+        var probe = pendingHit = worker.FindAsync(cursor);
         if (await Task.WhenAny(probe, Task.Delay(1400)) != probe || Exiting || overlay != null || pendingHit != probe)
             return;
         var file = await probe;
@@ -170,20 +211,26 @@ public partial class App : Application
     internal void PickFile()
     {
         if (overlay != null || Exiting) return;
+        releaseDelay.Stop();
         var dialog = new OpenFileDialog {
             Title = "Bloom — выберите файл",
             Filter = "Изображения и звук|*.png;*.jpg;*.jpeg;*.bmp;*.tiff;*.tif;*.gif;*.ico;*.jxr;*.wav"
         };
         if (dialog.ShowDialog() == true) StartMenu(dialog.FileName, false);
+        else ScheduleRelease();
     }
 
     private void StartMenu(string path, bool held, System.Drawing.Point? cursor = null)
     {
         try
         {
-            settings.SaveNow();
+            settings?.SaveNow();
+            ApplyTheme();
             overlay = new Overlay(path, Options, held, Error);
-            overlay.Closed += (_, _) => overlay = null;
+            overlay.Closed += (_, _) => {
+                overlay = null;
+                ScheduleRelease();
+            };
             overlay.Open(cursor ?? Forms.Cursor.Position);
         }
         catch (Exception ex)
@@ -198,7 +245,7 @@ public partial class App : Application
     {
         if (Exiting) return;
         if (overlay?.Busy == true) { Error("Дождитесь завершения конвертации."); return; }
-        settings.SaveNow();
+        settings?.SaveNow();
         Exiting = true;
         overlay?.Close();
         try { await store.Pending; }
@@ -209,6 +256,7 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         Exiting = true;
+        releaseDelay.Stop();
         SystemEvents.UserPreferenceChanged -= OnUserPreference;
         wait?.Unregister(null);
         activate?.Dispose();

@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bloom — внешний вид</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="preview.js"></script>
+</head>
+<body>
+  <svg width="0" height="0" aria-hidden="true" class="defs" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <linearGradient id="glass" x1="0" y1="0" x2="0.9" y2="1">
+        <stop stop-color="#f8ffff"/><stop offset=".23" stop-color="#dee4ff"/>
+        <stop offset=".58" stop-color="#fdfaff"/><stop offset=".85" stop-color="#c5ceff"/>
+        <stop offset="1" stop-color="#ffe4ea"/>
+      </linearGradient>
+      <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+        <stop stop-color="#fff"/><stop offset=".2" stop-color="#a7eaff"/>
+        <stop offset=".55" stop-color="#fff"/><stop offset=".75" stop-color="#ffc0e4"/>
+        <stop offset="1" stop-color="#feffd7"/>
+      </linearGradient>
+      <linearGradient id="blue" x1="0" y1="0" x2=".95" y2=".6">
+        <stop stop-color="#66dfff"/><stop offset=".38" stop-color="#126eff"/>
+        <stop offset=".85" stop-color="#1736ff"/><stop offset="1" stop-color="#326eff"/>
+      </linearGradient>
+      <path id="petal" d="M1 40 Q1 30 14 23 L48 5 C69 -6 83 11 83 40 C83 69 69 86 48 75 L14 57 Q1 50 1 40 Z"/>
+      <path id="file" d="M5 2h9l5 5v15H5z M14 2v6h5"/>
+      <symbol id="picture" viewBox="0 0 24 24">
+        <use href="#file"/><path d="m8 18 3-4 2 2 1-1 2 3z"/><circle cx="10" cy="10" r=".7"/>
+      </symbol>
+      <symbol id="tiles" viewBox="0 0 24 24">
+        <use href="#file"/><path stroke-width="2.5" d="M9.5 12h.2m4.8 0h.2M9.5 17h.2m4.8 0h.2"/>
+      </symbol>
+    </defs>
+  </svg>
+  <main>
+    <header>
+      <svg class="logo" viewBox="-20 -20 40 40" aria-hidden="true">
+        <g fill="url(#blue)">
+          <ellipse id="leaf" cy="-11" ry="8" rx="5"/>
+          <use href="#leaf" transform="rotate(60)"/><use href="#leaf" transform="rotate(120)"/>
+          <use href="#leaf" transform="rotate(180)"/><use href="#leaf" transform="rotate(240)"/>
+          <use href="#leaf" transform="rotate(300)"/>
+        </g>
+      </svg>
+      <strong>Bloom</strong><span>Настройки</span>
+    </header>
+    <div class="layout">
+      <section class="settings">
+        <h1>Внешний вид</h1>
+        <p>Подберите удобный размер меню вокруг курсора.</p>
+        <div class="range-title">
+          <label for="scale">Масштаб меню</label>
+          <output id="value" for="scale"></output>
+        </div>
+        <input id="scale" type="range" min="75" max="150" step="5" value="100">
+        <div class="ends"><span>75%</span><span>150%</span></div>
+        <dl>
+          <div><dt>Диаметр меню</dt><dd id="diameter"></dd></div>
+          <div><dt>Индикатор прогресса</dt><dd id="indicator"></dd></div>
+        </dl>
+        <button id="reset" type="button">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1 7M4 4v6h6"/></svg>
+          Сбросить до 100%
+        </button>
+      </section>
+      <section class="preview" aria-label="Предпросмотр">
+        <div class="stage-head">
+          <h2>Предпросмотр</h2>
+          <button type="button" id="background" title="Светлый фон" aria-label="Светлый фон" aria-pressed="false">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+              <circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/>
+            </svg>
+          </button>
+        </div>
+        <div class="scene">
+          <div id="sample">
+            <div id="flower" role="group" aria-label="Меню форматов">
+              <div id="source">
+                <svg viewBox="0 0 48 48" aria-hidden="true">
+                  <defs>
+                    <linearGradient id="sky" x2="0" y2="1">
+                      <stop stop-color="#505ab2"/><stop offset=".4" stop-color="#ff884c"/>
+                      <stop offset=".56" stop-color="#ffce6b"/><stop offset="1" stop-color="#3a2456"/>
+                    </linearGradient>
+                  </defs>
+                  <rect fill="url(#sky)" width="48" height="48"/>
+                  <circle fill="#fff5aa" cx="34" cy="20" r="5"/>
+                  <path fill="#925666" d="M0 25 12 14 26 26 43 18 48 22V48H0Z"/>
+                  <path fill="#282445" d="M0 21 6 22 17 10 29 24 35 28 48 24V48H0Z"/>
+                  <path fill="#f3c6b6" d="M10 18 17 10 24 18 17 14 16 17 14 16Z"/>
+                </svg>
+                <b>JPG</b>
+              </div>
+              <div id="presets" role="group" aria-label="Сжатие PNG" hidden>
+                <button>Быстро</button><button>Баланс</button><button>Сильное сжатие</button>
+              </div>
+            </div>
+            <div id="status" hidden>
+              <svg viewBox="0 0 48 48" aria-hidden="true">
+                <circle cx="24" cy="24" r="22" pathLength="100"/>
+                <path d="m14 24 7 7 13-14"/>
+              </svg>
+              <strong>68%</strong>
+              <span id="caption"></span>
+            </div>
+          </div>
+        </div>
+        <div class="switch" role="group" aria-label="Состояние меню">
+          <button data-state="menu" aria-pressed="true">Меню</button>
+          <button data-state="progress" aria-pressed="false">Процесс</button>
+          <button data-state="done" aria-pressed="false">Готово</button>
+        </div>
+      </section>
+    </div>
+    <footer>
+      <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.3"/></svg>
+      <span>Задержите курсор на PNG, чтобы увидеть настройки сжатия. Это демонстрация без обработки файлов.</span>
+    </footer>
+  </main>
+</body>
+</html>

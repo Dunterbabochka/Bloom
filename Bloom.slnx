@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/Bloom/Bloom.csproj" />
+  <Project Path="tests/Bloom.Checks/Bloom.Checks.csproj" />
+</Solution>

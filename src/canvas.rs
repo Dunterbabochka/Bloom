@@ -46,10 +46,16 @@ const FORMAT: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT {
     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
 };
 
+#[cfg(test)]
+thread_local! {
+    pub static FRAME_TIMES: std::cell::RefCell<Vec<std::time::Instant>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub struct Canvas {
     pub width: u32,
     pub height: u32,
     surface: IWICBitmap,
+    output: WindowBuffer,
     factory: ID2D1Factory,
     write: IDWriteFactory,
     rt: ID2D1RenderTarget,
@@ -77,18 +83,26 @@ impl Canvas {
             };
             let rt = factory.CreateWicBitmapRenderTarget(&surface, &props)?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            rt.BeginDraw();
-            rt.Clear(None);
+
             Ok(Self {
                 width,
                 height,
                 surface,
+                output: WindowBuffer::new(width, height)?,
                 factory,
                 write,
                 rt,
             })
         }
     }
+    pub fn begin(&self) {
+        unsafe {
+            self.rt.BeginDraw();
+            self.transform(0., 0., 1.);
+            self.rt.Clear(None);
+        }
+    }
+
     pub fn finish(&self) -> Result<()> {
         unsafe {
             self.rt.EndDraw(None, None)?;
@@ -200,9 +214,7 @@ impl Canvas {
                 w * scale,
                 h * scale,
             ]);
-            self.rt.BeginDraw();
-            self.transform(0., 0., 1.);
-            self.rt.Clear(None);
+            self.begin();
             self.rt.DrawBitmap(
                 bitmap,
                 Some(&b),
@@ -390,9 +402,38 @@ impl Canvas {
     }
 
     pub fn present(&self, hwnd: HWND, pos: POINT) -> Result<()> {
+        self.output.present(&self.surface, hwnd, pos)
+    }
+
+    #[cfg(test)]
+    pub fn pixels(&self) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; (self.width * self.height * 4) as usize];
+        unsafe {
+            self.surface
+                .CopyPixels(null(), self.width * 4, &mut bytes)?
+        }
+        for p in bytes.as_chunks_mut::<4>().0 {
+            p.swap(0, 2)
+        }
+        Ok(bytes)
+    }
+}
+
+// A top-down DIB and a memory DC live for the lifetime of one presentation
+// surface. Reusing these avoids allocating and clearing megabytes per frame.
+struct WindowBuffer {
+    size: SIZE,
+    dc: HDC,
+    bmp: HBITMAP,
+    previous: HGDIOBJ,
+    bits: *mut u8,
+}
+
+impl WindowBuffer {
+    fn new(width: u32, height: u32) -> Result<Self> {
         let size = SIZE {
-            cx: self.width as i32,
-            cy: self.height as i32,
+            cx: width as i32,
+            cy: height as i32,
         };
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -411,49 +452,58 @@ impl Canvas {
             let bmp = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
             let dc = CreateCompatibleDC(None);
             let previous = SelectObject(dc, bmp.into());
-            let result = (|| -> Result<()> {
-                // The top-down DIB and the WIC target have the same premultiplied BGRA layout.
-                let pixels = std::slice::from_raw_parts_mut(
-                    bits.cast(),
-                    (self.width * self.height * 4) as usize,
-                );
-                self.surface.CopyPixels(null(), self.width * 4, pixels)?;
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                UpdateLayeredWindow(
-                    hwnd,
-                    None,
-                    Some(&pos),
-                    Some(&size),
-                    Some(dc),
-                    Some(&POINT::default()),
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
-                )?;
-                Ok(())
-            })();
-            SelectObject(dc, previous);
-            let _ = DeleteDC(dc);
-            let _ = DeleteObject(bmp.into());
-            result
+
+            if dc.is_invalid() || previous.is_invalid() {
+                let _ = DeleteDC(dc);
+                let _ = DeleteObject(bmp.into());
+                anyhow::bail!("Не удалось создать графический буфер Bloom.");
+            }
+            Ok(Self {
+                size,
+                dc,
+                bmp,
+                previous,
+                bits: bits.cast(),
+            })
         }
     }
-
-    #[cfg(test)]
-    pub fn pixels(&self) -> Result<Vec<u8>> {
-        let mut bytes = vec![0; (self.width * self.height * 4) as usize];
+    fn present(&self, surface: &IWICBitmap, hwnd: HWND, pos: POINT) -> Result<()> {
         unsafe {
-            self.surface
-                .CopyPixels(null(), self.width * 4, &mut bytes)?
+            let stride = self.size.cx as u32 * 4;
+            // Both buffers are premultiplied BGRA, with no row padding.
+            // CopyPixels finishes before the DIB is submitted to the window.
+            let pixels =
+                std::slice::from_raw_parts_mut(self.bits, stride as usize * self.size.cy as usize);
+            surface.CopyPixels(null(), stride, pixels)?;
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&pos),
+                Some(&self.size),
+                Some(self.dc),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )?;
+            #[cfg(test)]
+            FRAME_TIMES.with(|times| times.borrow_mut().push(std::time::Instant::now()));
         }
-        for p in bytes.as_chunks_mut::<4>().0 {
-            p.swap(0, 2)
+        Ok(())
+    }
+}
+impl Drop for WindowBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            let _ = DeleteDC(self.dc);
+            let _ = DeleteObject(self.bmp.into());
         }
-        Ok(bytes)
     }
 }

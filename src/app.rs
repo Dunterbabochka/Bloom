@@ -22,9 +22,11 @@ use windows::{
     },
 };
 
+mod pacing;
 #[cfg(test)]
 mod tests;
 mod transition;
+use pacing::FrameClock;
 use transition::{Destination, Slide};
 const CLASS: PCWSTR = w!("Bloom.Rust.Settings");
 const TRAY: u32 = WM_APP + 10;
@@ -38,9 +40,10 @@ static TASKBAR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 const TICK: usize = 1;
 const PREVIEW: usize = 2;
 const PROBE: usize = 3;
-const SLIDE: usize = 4;
 const MINIMIZE: u32 = WM_APP + 17;
 const RESTORED: u32 = WM_APP + 18;
+const FRAME: u32 = WM_APP + 19;
+const PROBE_READY: u32 = WM_APP + 20;
 
 pub fn warn(text: &str) {
     unsafe {
@@ -206,6 +209,7 @@ struct App {
     placed: bool,
     minimized: bool,
     slide: Option<Slide>,
+    settings_canvas: Option<crate::canvas::Canvas>,
     demo_start: Option<Instant>,
     dragging: bool,
     key_id: i32,
@@ -263,8 +267,10 @@ impl App {
         };
         let (area, dpi) = screen(point);
         let (w, h) = (area.right - area.left, area.bottom - area.top);
-        self.scale = dpi.min(w as f32 / 956.).min(h as f32 / 706.).max(0.5);
-        let canvas = self.settings.render(self.scale)?;
+        let scale = dpi.min(w as f32 / 956.).min(h as f32 / 706.).max(0.5);
+        let reuse = self.settings_canvas.take().filter(|_| self.scale == scale);
+        self.scale = scale;
+        let canvas = self.settings.render(scale, reuse)?;
         let (dx, dy) = (
             (w - canvas.width as i32).max(0),
             (h - canvas.height as i32).max(0),
@@ -282,7 +288,9 @@ impl App {
     }
     fn draw(&mut self) -> Result<()> {
         let (canvas, pos) = self.layout()?;
-        canvas.present(self.hwnd, pos)
+        canvas.present(self.hwnd, pos)?;
+        self.settings_canvas = Some(canvas);
+        Ok(())
     }
     fn cancel_menu(&mut self) {
         if let Some(menu) = &mut self.overlay {
@@ -322,27 +330,34 @@ impl App {
         }
         let point = cursor();
         let (tx, receiver) = channel();
+        let window = self.hwnd.0 as usize;
         std::thread::spawn(move || {
-            let _ = tx.send(shell::hovered(point));
+            if tx.send(shell::hovered(point)).is_ok() {
+                // Wake the UI as soon as the path is available instead of
+                // quantizing every Alt+Q to the low-priority polling timer.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(window as *mut _)),
+                        PROBE_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
         });
         self.probe = Some(Probe {
             point,
             receiver,
             started: Instant::now(),
         });
-        self.timer(PROBE, 16);
+        self.timer(PROBE, 500);
     }
     fn check_probe(&mut self) -> Result<()> {
         let Some(probe) = self.probe.as_ref() else {
             return Ok(());
         };
         let found = match probe.receiver.try_recv() {
-            Err(TryRecvError::Empty) => {
-                if probe.started.elapsed() > Duration::from_millis(1400) {
-                    self.timer(PROBE, 500);
-                }
-                return Ok(());
-            }
+            Err(TryRecvError::Empty) => return Ok(()),
             Ok(file) => file,
             Err(_) => None,
         };
@@ -404,9 +419,7 @@ impl App {
         let changed = wheel.hover(x, y, Instant::now());
         let needs_timeout = wheel.active.is_some_and(|f| f.options().is_some())
             && (!wheel.options || wheel.hit(x, y).is_none());
-        let delay = if wheel.moving() {
-            16
-        } else if needs_timeout {
+        let delay = if needs_timeout && !wheel.moving() {
             60
         } else {
             0
@@ -454,12 +467,11 @@ impl App {
             if self.settings.wheel.animate {
                 self.demo_start = Some(Instant::now());
                 self.settings.demo_progress = 0.;
-                self.timer(PREVIEW, 16);
             } else {
                 self.demo_start = None;
                 self.settings.demo_progress = 1.;
-                self.timer(PREVIEW, 0);
             }
+            self.timer(PREVIEW, 0);
         } else if hit(KEY) {
             self.settings.recording = true;
         } else if hit(RESET) {
@@ -522,10 +534,45 @@ impl App {
     fn busy(&self) -> bool {
         self.overlay.as_ref().is_some_and(Overlay::busy)
     }
+    fn next_message(&self, clock: &mut FrameClock) -> Result<Option<MSG>> {
+        let target = if self.overlay.as_ref().is_some_and(Overlay::animating) {
+            Some(self.popup)
+        } else if self.slide.is_some() || self.demo_start.is_some() || self.settings.wheel.moving()
+        {
+            Some(self.hwnd)
+        } else {
+            None
+        };
+        clock.next(target)
+    }
+    fn tick_menu(&mut self) -> Result<()> {
+        if let Some(menu) = &mut self.overlay {
+            match menu.tick(cursor()) {
+                Ok(true) => {}
+                Ok(false) => self.close_menu(),
+                Err(e) => {
+                    self.close_menu();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
     fn event(&mut self, msg: &MSG) -> Result<()> {
         let hwnd = msg.hwnd;
         let key = msg.wParam.0;
         match msg.message {
+            FRAME => {
+                if self.overlay.as_ref().is_some_and(Overlay::animating) {
+                    self.tick_menu()?;
+                }
+                if self.slide.is_some() {
+                    self.slide_tick(Instant::now())?;
+                } else if self.demo_start.is_some() || self.settings.wheel.moving() {
+                    self.preview()?;
+                }
+            }
+            PROBE_READY if hwnd == self.hwnd => self.check_probe()?,
             SHOW => self.show()?,
             MINIMIZE if hwnd == self.hwnd => self.hide(Destination::Taskbar)?,
             RESTORED
@@ -564,15 +611,10 @@ impl App {
             WM_HOTKEY if key == self.key_id as usize => self.probe(),
             WM_TIMER if hwnd == self.hwnd => match key {
                 PROBE => self.check_probe()?,
-                TICK => {
-                    if let Some(menu) = &mut self.overlay {
-                        if !menu.tick(cursor())? {
-                            self.close_menu();
-                        }
-                    }
+                TICK if !self.overlay.as_ref().is_some_and(Overlay::animating) => {
+                    self.tick_menu()?
                 }
                 PREVIEW => self.preview()?,
-                SLIDE => self.slide_tick(Instant::now())?,
                 _ => {}
             },
             CLOSE_WINDOW if hwnd == self.hwnd => self.hide(Destination::Tray)?,
@@ -601,7 +643,10 @@ impl App {
             WM_MOUSEMOVE if hwnd == self.hwnd => {
                 if self.dragging {
                     self.slider(self.local().0)?;
-                } else if self.settings.demo == 0 {
+                } else if self.settings.demo == 0
+                    && self.demo_start.is_none()
+                    && !self.settings.wheel.moving()
+                {
                     self.preview()?;
                 }
             }
@@ -645,6 +690,7 @@ pub fn run() -> Result<()> {
             placed: false,
             minimized: false,
             slide: None,
+            settings_canvas: None,
             demo_start: None,
             dragging: false,
             key_id: 0,
@@ -658,12 +704,9 @@ pub fn run() -> Result<()> {
         if let Err(e) = registered {
             warn(&e.to_string());
         }
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+        let mut clock = FrameClock::new();
+        while let Some(msg) = app.next_message(&mut clock)? {
             if let Err(e) = app.event(&msg) {
-                if msg.message == WM_TIMER && msg.wParam.0 == TICK {
-                    app.close_menu();
-                }
                 warn(&format!("{e:#}"));
             }
         }

@@ -38,8 +38,12 @@ impl Settings {
             wheel: Wheel::new(Format::Jpg),
         }
     }
-    pub fn render(&self, scale: f32) -> Result<Canvas> {
-        let c = Canvas::new(956., 706., scale)?;
+    pub fn render(&self, scale: f32, reuse: Option<Canvas>) -> Result<Canvas> {
+        let c = match reuse {
+            Some(canvas) => canvas,
+            None => Canvas::new(956., 706., scale)?,
+        };
+        c.begin();
         let p = self.prefs;
         let dark = p.dark();
         let (bg, line, ink, hint, base, selected, accent) = if dark {
@@ -480,6 +484,7 @@ fn motion_frames() -> Result<()> {
         let mut last_coverage = 0;
         for reveal in [0.08, 0.5, 1.] {
             let frame = Canvas::new(300., 300., scale)?;
+            frame.begin();
             frame.transform(150., 150., 1.);
             frame.input_area(true, false)?;
             wheel(&frame, &menu, true, None, reveal)?;
@@ -501,6 +506,7 @@ fn motion_frames() -> Result<()> {
 
     // Render the live paths to a small contact sheet for visual regressions.
     let c = Canvas::new(900., 600., 1.)?;
+    c.begin();
     c.panel([0., 0., 900., 600.], 0., [0x173e89, 0x231843], 0)?;
     for (i, t) in [0.25, 0.65, 1.].into_iter().enumerate() {
         c.transform(150. + i as f32 * 300., 150., 1.);
@@ -533,7 +539,7 @@ fn renders() -> Result<()> {
             theme,
             ..Default::default()
         });
-        let c = settings.render(1.)?;
+        let c = settings.render(1., None)?;
         let bytes = c.pixels()?;
         let alpha = |x: usize, y: usize| bytes[(y * 956 + x) * 4 + 3];
         assert_eq!(alpha(450, 200), 0);
@@ -549,7 +555,7 @@ fn renders() -> Result<()> {
         }
         for demo in 1..=2 {
             settings.demo = demo;
-            settings.render(1.25)?;
+            settings.render(1.25, None)?;
         }
     }
     Ok(())

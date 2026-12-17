@@ -27,12 +27,14 @@ use windows::Win32::{
 pub struct Overlay {
     hwnd: HWND,
     path: PathBuf,
-    prefs: Prefs,
+    canvas: Canvas,
+    dark: bool,
     wheel: Wheel,
     origin: POINT,
     pos: POINT,
     scale: f32,
     held: bool,
+    prefs: Prefs,
     thumbnail: Option<Thumbnail>,
     loading: Receiver<Thumbnail>,
     state: State,
@@ -144,12 +146,14 @@ impl Overlay {
         let mut menu = Self {
             hwnd,
             path,
-            prefs,
+            canvas: Canvas::new(300., 300., scale)?,
+            dark: prefs.dark(),
             wheel: Wheel::new(source),
             origin,
             pos,
             scale,
             held,
+            prefs,
             thumbnail: None,
             loading,
             state: State::Menu,
@@ -157,11 +161,11 @@ impl Overlay {
             last: None,
         };
         menu.present(Frame::Flower(opening(Duration::ZERO, menu.wheel.animate)))?;
-        menu.started = Instant::now();
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         }
+        menu.started = Instant::now();
         Ok(menu)
     }
 
@@ -169,15 +173,16 @@ impl Overlay {
         if self.last == Some(frame) {
             return Ok(());
         }
-        let c = Canvas::new(300., 300., self.scale)?;
+        let c = &self.canvas;
+        c.begin();
         c.transform(150., 150., 1.);
-        let dark = self.prefs.dark();
+        let dark = self.dark;
         if matches!(self.state, State::Menu) {
             c.input_area(self.wheel.targets.len() > 1, self.wheel.options)?;
         }
         match frame {
             Frame::Flower(reveal) => {
-                view::wheel(&c, &self.wheel, dark, self.thumbnail.as_ref(), reveal)?
+                view::wheel(c, &self.wheel, dark, self.thumbnail.as_ref(), reveal)?
             }
             Frame::Status {
                 value,
@@ -188,7 +193,7 @@ impl Overlay {
                     State::Working { label, .. } | State::Done(label) => label,
                     _ => unreachable!(),
                 };
-                c.opacity(opacity, || view::status(&c, value, label, dark, reveal))?;
+                c.opacity(opacity, || view::status(c, value, label, dark, reveal))?;
             }
             Frame::Blank => {}
         }
@@ -196,6 +201,21 @@ impl Overlay {
         c.present(self.hwnd, self.pos)?;
         self.last = Some(frame);
         Ok(())
+    }
+
+    pub fn animating(&self) -> bool {
+        if !self.wheel.animate {
+            return false;
+        }
+        match (&self.state, self.last) {
+            (State::Menu, Some(Frame::Flower(t))) => t < 1. || self.wheel.moving(),
+            (State::Closing(_), _) | (State::Working { .. }, Some(Frame::Flower(_))) => true,
+            (State::Done(_), Some(Frame::Status { reveal, .. })) => {
+                reveal < 1. || self.started.elapsed() >= Duration::from_millis(1500)
+            }
+            (State::Working { .. }, Some(Frame::Status { reveal, .. })) => reveal < 1.,
+            _ => false,
+        }
     }
 
     pub fn busy(&self) -> bool {

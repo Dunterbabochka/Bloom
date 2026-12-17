@@ -25,12 +25,16 @@ fn native_window_and_conversion() -> Result<()> {
         placed: false,
         minimized: false,
         slide: None,
+        settings_canvas: None,
         demo_start: None,
         dragging: false,
         key_id: 0,
         probe: None,
         overlay: None,
     };
+    if std::env::var_os("BLOOM_TIMINGS").is_some() {
+        measure_frames(&mut app, &input)?;
+    }
     let end = || Instant::now() + Duration::from_secs(1);
     app.show()?;
     app.slide_tick(Instant::now() + Duration::from_millis(85))?;
@@ -50,6 +54,7 @@ fn native_window_and_conversion() -> Result<()> {
     app.hide(Destination::Tray)?;
     app.slide_tick(end())?;
     ensure!(!unsafe { IsWindowVisible(hwnd).as_bool() });
+    ensure!(app.settings_canvas.is_none());
     let origin = app.position();
     let point = POINT {
         x: origin.x + (478. * app.scale) as i32,
@@ -123,6 +128,79 @@ fn native_window_and_conversion() -> Result<()> {
     unsafe {
         DestroyWindow(popup)?;
         DestroyWindow(hwnd)?;
+    }
+    Ok(())
+}
+
+// Optional interactive benchmark. Count completed layered window submissions,
+// not just timer notifications, and keep measurements out of production builds.
+fn measure_frames(app: &mut App, path: &std::path::Path) -> Result<()> {
+    use crate::canvas::FRAME_TIMES;
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut mode);
+    }
+    eprintln!(
+        "Primary {} Hz, animations={}",
+        mode.dmDisplayFrequency,
+        crate::motion::windows_enabled()
+    );
+    if !crate::motion::windows_enabled() {
+        return Ok(());
+    }
+    for _ in 0..3 {
+        for phase in ["open", "minimize", "restore", "hide", "wheel"] {
+            // Simulate the idle interval between user actions. No deadline
+            // from a previous transition should affect the first frame.
+            let mut clock = FrameClock::new();
+            FRAME_TIMES.with(|v| v.borrow_mut().clear());
+            let start = Instant::now();
+            match phase {
+                "open" | "restore" => app.show()?,
+                "minimize" => app.hide(Destination::Taskbar)?,
+                "hide" => app.hide(Destination::Tray)?,
+                _ => app.open(path.to_path_buf(), cursor(), false)?,
+            }
+            let setup = start.elapsed();
+            let mut rendering = vec![];
+            while app.slide.is_some() || app.overlay.as_ref().is_some_and(Overlay::animating) {
+                ensure!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "animation timeout"
+                );
+                let Some(msg) = app.next_message(&mut clock)? else {
+                    anyhow::bail!("Benchmark interrupted");
+                };
+                let rendering_start = Instant::now();
+                app.event(&msg)?;
+                if msg.message == FRAME {
+                    rendering.push(rendering_start.elapsed().as_secs_f64() * 1000.);
+                }
+            }
+            let times = FRAME_TIMES.with(|v| v.take());
+            // The first submission precedes ShowWindow. Account for the time
+            // spent showing the window separately from the visible animation.
+            let first = times
+                .first()
+                .map_or(0., |t| (*t - start).as_secs_f64() * 1000.);
+            let mut intervals: Vec<_> = times
+                .windows(2)
+                .map(|p| (p[1] - p[0]).as_secs_f64() * 1000.)
+                .collect();
+            let first_gap = intervals.first().copied().unwrap_or_default();
+            let max_after_first = intervals.iter().skip(1).copied().fold(0., f64::max);
+            intervals.sort_by(f64::total_cmp);
+            rendering.sort_by(f64::total_cmp);
+            let median = |v: &[f64]| v.get(v.len() / 2).copied().unwrap_or_default();
+            eprintln!(
+                "{phase} {:.2}x: {} frames, first {first:.1}ms, setup {:.1}ms, first gap {first_gap:.2}ms, median gap {:.2}ms, subsequent max {max_after_first:.2}ms, median render {:.2}ms",
+                app.scale, times.len(), setup.as_secs_f64() * 1000., median(&intervals), median(&rendering)
+            );
+            app.close_menu();
+        }
     }
     Ok(())
 }

@@ -84,8 +84,16 @@ impl Slide {
 
 impl App {
     fn finish_slide(&mut self, destination: Destination) {
-        self.slide = None;
-        self.timer(SLIDE, 0);
+        // A visible settings window can reuse its buffers for the preview
+        // and for closing. Release them entirely in the tray or minimized.
+        let slide = self.slide.take();
+        if destination == Destination::Visible {
+            if let Some(slide) = slide {
+                self.settings_canvas = Some(slide.canvas);
+            }
+        } else {
+            self.settings_canvas = None;
+        }
         unsafe {
             match destination {
                 Destination::Visible => {}
@@ -110,6 +118,7 @@ impl App {
                 Err(e) => {
                     self.finish_slide(dest);
                     if dest == Destination::Visible {
+                        self.settings_canvas = None;
                         self.draw()?;
                     }
                     return Err(e);
@@ -134,12 +143,14 @@ impl App {
         if let Some(slide) = &mut self.slide {
             slide.redirect(dest);
         } else {
-            let (canvas, pos) = self.layout()?;
+            let (canvas, pos) = match self.settings_canvas.take() {
+                Some(canvas) if source == Destination::Visible => (canvas, self.position()),
+                _ => self.layout()?,
+            };
             let mut slide = Slide::new(canvas, source, dest)?;
             slide.update(slide.started, self.hwnd, pos)?;
             self.slide = Some(slide);
         }
-        self.timer(SLIDE, 16);
         Ok(())
     }
 
@@ -160,6 +171,12 @@ impl App {
             self.transition(source, Destination::Visible)?;
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
+            // ShowWindow can take several refresh intervals on a cold open.
+            if source != Destination::Visible {
+                if let Some(slide) = self.slide.as_mut() {
+                    slide.started = Instant::now();
+                }
+            }
         }
         Ok(())
     }

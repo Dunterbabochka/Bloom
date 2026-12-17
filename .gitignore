@@ -5,6 +5,7 @@ dist/
 .idea/
 *.user
 .build/
+/target/
 /docs/concepts/
 /docs/**/*.png
 !/docs/design/settings-dark.png

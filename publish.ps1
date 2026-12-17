@@ -1,47 +1,66 @@
-param([switch]$Archive)
+param([switch]$Archive, [switch]$Test)
 
 $ErrorActionPreference = 'Stop'
-$project = Join-Path $PSScriptRoot 'src\Bloom\Bloom.csproj'
-$output = Join-Path $PSScriptRoot 'dist'
-$publishDir = if ($Archive) { Join-Path $PSScriptRoot '.build\package' } else { $output }
-dotnet publish $project -c Release -r win-x64 --self-contained true -o $publishDir `
-    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
-    -p:EnableCompressionInSingleFile=false -p:DebugType=None
-if ($LASTEXITCODE -ne 0) { throw 'Bloom publish failed.' }
-$exe = Get-Item -LiteralPath (Join-Path $publishDir 'Bloom.exe')
-if (!$Archive) { return $exe }
-
-# Only ship the application and explicit notices, even when dist contains older builds.
-$assets = Get-Content -Raw (Join-Path $PSScriptRoot 'src\Bloom\obj\project.assets.json') | ConvertFrom-Json
-$downloads = $assets.project.frameworks.PSObject.Properties.Value.downloadDependencies
-$files = @{
-    'Bloom.exe' = $exe.FullName
-    'LICENSE.txt' = Join-Path $PSScriptRoot 'LICENSE'
-}
-foreach ($pack in 'Microsoft.NETCore.App.Runtime.win-x64', 'Microsoft.WindowsDesktop.App.Runtime.win-x64') {
-    $item = $downloads | Where-Object name -EQ $pack
-    if (!$item) { throw "Missing runtime pack: $pack" }
-    $version = $item.version.TrimStart('[').Split(',')[0]
-    $folder = Join-Path $assets.project.restore.packagesPath "$pack\$version"
-    $license = if ($pack -like 'Microsoft.NETCore.*') { 'LICENSE.TXT' } else { 'LICENSE' }
-    $files["licenses/$pack/LICENSE.txt"] = Join-Path $folder $license
-    $notices = Join-Path $folder 'THIRD-PARTY-NOTICES.TXT'
-    if (Test-Path -LiteralPath $notices) { $files["licenses/$pack/THIRD-PARTY-NOTICES.txt"] = $notices }
-}
-
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-New-Item -ItemType Directory -Force -Path $output | Out-Null
-$archivePath = Join-Path $output 'Bloom-win-x64.zip'
-$temporary = Join-Path $publishDir ([IO.Path]::GetRandomFileName())
-$zip = [IO.Compression.ZipFile]::Open($temporary, 'Create')
+$previousPath = $env:Path
+$previousCargo = $env:CARGO_HOME
+Push-Location $PSScriptRoot
 try {
-    foreach ($entry in $files.GetEnumerator()) {
-        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $entry.Value, $entry.Key) | Out-Null
+    if (-not (Get-Command cargo.exe -ErrorAction SilentlyContinue) -and
+        (Test-Path -LiteralPath '.build\toolchain\bin\cargo.exe')) {
+        $env:CARGO_HOME = "$PSScriptRoot\.build\cargo"
+        $local = "$PSScriptRoot\.build\toolchain"
+        $tools = "$local\lib\rustlib\x86_64-pc-windows-gnu\bin"
+        $env:Path = "$local\bin;$PSScriptRoot\.build\msys\mingw64\bin;$tools;$tools\self-contained;$env:Path;C:\Program Files\Git\mingw64\bin"
     }
+    if ($Test) {
+        cargo test --locked --release
+        if ($LASTEXITCODE) { throw 'Bloom tests failed.' }
+    }
+    cargo build --locked --release
+    if ($LASTEXITCODE) { throw 'Bloom build failed.' }
+    $output = New-Item -ItemType Directory -Force -Path 'dist\rust'
+    $exe = Copy-Item -LiteralPath 'target\release\Bloom.exe' -Destination $output.FullName -PassThru
+    $exe
+    if (!$Archive) { return }
+
+    $hostLine = rustc -vV | Select-String -Pattern '^host: (.+)$'
+    $triple = $hostLine.Matches.Groups[1].Value
+    if ($triple -notlike 'x86_64-pc-windows-*') { throw 'Windows x64 is required for this archive.' }
+    $metadata = cargo metadata --format-version 1 --locked --filter-platform $triple | ConvertFrom-Json
+    if ($LASTEXITCODE) { throw 'Cannot read dependency licenses.' }
+    $files = @{
+        'Bloom.exe' = $exe.FullName
+        'LICENSE.txt' = Join-Path $PSScriptRoot 'LICENSE'
+    }
+    foreach ($package in $metadata.packages) {
+        if (!$package.source) { continue }
+        $folder = Split-Path -Parent $package.manifest_path
+        $notices = Get-ChildItem -LiteralPath $folder -File |
+            Where-Object Name -Match '^(COPYING|LICEN[SC]E|NOTICE|COPYRIGHT)'
+        if (!$notices) { throw "No license found for $($package.name)" }
+        foreach ($notice in $notices) {
+            $files["licenses/$($package.name)-$($package.version)/$($notice.Name)"] = $notice.FullName
+        }
+    }
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $name = 'Bloom-rust-win-x64.zip'
+    $archivePath = Join-Path $output.FullName $name
+    $temporary = Join-Path $output.FullName ([IO.Path]::GetRandomFileName())
+    $zip = [IO.Compression.ZipFile]::Open($temporary, 'Create')
+    try {
+        foreach ($entry in $files.GetEnumerator()) {
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $entry.Value, $entry.Key) | Out-Null
+        }
+    } finally {
+        $zip.Dispose()
+    }
+    Move-Item -LiteralPath $temporary -Destination $archivePath -Force
+    $hash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
+    "$hash  $name" | Set-Content -LiteralPath "$archivePath.sha256" -Encoding ASCII
+    Get-Item -LiteralPath $archivePath, "$archivePath.sha256"
 } finally {
-    $zip.Dispose()
+    $env:Path = $previousPath
+    $env:CARGO_HOME = $previousCargo
+    Pop-Location
 }
-Move-Item -LiteralPath $temporary -Destination $archivePath -Force
-$hash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
-"$hash  Bloom-win-x64.zip" | Set-Content -LiteralPath "$archivePath.sha256" -Encoding ASCII
-Get-Item -LiteralPath $archivePath, "$archivePath.sha256"

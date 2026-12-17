@@ -1,0 +1,631 @@
+use crate::{
+    canvas::{inside, Box2},
+    overlay::{self, Overlay},
+    prefs::{self, Prefs, Theme},
+    shell,
+    view::*,
+    Apartment,
+};
+use anyhow::{ensure, Result};
+use std::{
+    path::PathBuf,
+    sync::mpsc::{channel, Receiver, TryRecvError},
+    time::{Duration, Instant},
+};
+use windows::{
+    core::{w, HSTRING, PCWSTR},
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    },
+};
+
+#[cfg(test)]
+mod tests;
+const CLASS: PCWSTR = w!("Bloom.Rust.Settings");
+const TRAY: u32 = WM_APP + 10;
+const TRAY_CLICK: u32 = WM_APP + 11;
+const CLOSE_WINDOW: u32 = WM_APP + 12;
+const REFRESH: u32 = WM_APP + 13;
+const SHOW: u32 = WM_APP + 14;
+const LOST_FOCUS: u32 = WM_APP + 15;
+const RESTORE_TRAY: u32 = WM_APP + 16;
+static TASKBAR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const TICK: usize = 1;
+const PREVIEW: usize = 2;
+const PROBE: usize = 3;
+
+pub fn warn(text: &str) {
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(text),
+            w!("Bloom"),
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+        );
+    }
+}
+
+fn cursor() -> POINT {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    p
+}
+pub fn screen(point: POINT) -> (RECT, f32) {
+    unsafe {
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        let (mut x, mut y) = (96, 96);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+        (info.rcWork, x as f32 / 96.)
+    }
+}
+
+// Forward sent messages to the main queue. No mutable Rust state is borrowed
+// by Win32 callbacks while dialogs or system move/resize loops are running.
+unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let event = match msg {
+        WM_CLOSE => CLOSE_WINDOW,
+        TRAY => TRAY_CLICK,
+        n if n >= 0xc000 && n == TASKBAR.load(std::sync::atomic::Ordering::Relaxed) => RESTORE_TRAY,
+        WM_ACTIVATE if wp.0 & 0xffff == 0 => LOST_FOCUS,
+        WM_DPICHANGED | WM_SETTINGCHANGE | WM_EXITSIZEMOVE => REFRESH,
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    };
+    let _ = PostMessageW(Some(hwnd), event, wp, lp);
+    LRESULT(0)
+}
+
+fn window(instance: HINSTANCE, icon: HICON, overlay: bool) -> Result<HWND> {
+    unsafe {
+        let name = if overlay {
+            w!("Bloom.Rust.Wheel")
+        } else {
+            CLASS
+        };
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            hIcon: icon,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: name,
+            ..Default::default()
+        };
+        ensure!(
+            RegisterClassW(&class) != 0,
+            "Не удалось зарегистрировать окно."
+        );
+        let (ex, style) = if overlay {
+            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WS_POPUP)
+        } else {
+            (WS_EX_APPWINDOW, WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU)
+        };
+        Ok(CreateWindowExW(
+            ex | WS_EX_LAYERED,
+            name,
+            w!("Bloom"),
+            style,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?)
+    }
+}
+
+struct Tray(NOTIFYICONDATAW);
+impl Tray {
+    fn new(hwnd: HWND, icon: HICON) -> Result<Self> {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
+            uCallbackMessage: TRAY,
+            hIcon: icon,
+            ..Default::default()
+        };
+        for (slot, c) in data.szTip.iter_mut().zip("Bloom · Rust".encode_utf16()) {
+            *slot = c;
+        }
+        ensure!(
+            unsafe { Shell_NotifyIconW(NIM_ADD, &data).as_bool() },
+            "Не удалось добавить значок в трей."
+        );
+        Ok(Self(data))
+    }
+    fn menu(&self) -> Result<i32> {
+        unsafe {
+            let hwnd = self.0.hWnd;
+            let menu = CreatePopupMenu()?;
+            let result = (|| -> Result<i32> {
+                AppendMenuW(menu, MF_STRING, 1, w!("Настройки"))?;
+                AppendMenuW(menu, MF_STRING, 2, w!("Выбрать файл…"))?;
+                AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+                AppendMenuW(menu, MF_STRING, 3, w!("Выход"))?;
+                let _ = SetForegroundWindow(hwnd);
+                let p = cursor();
+                Ok(TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                    p.x,
+                    p.y,
+                    None,
+                    hwnd,
+                    None,
+                )
+                .0)
+            })();
+            let _ = DestroyMenu(menu);
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            result
+        }
+    }
+}
+impl Drop for Tray {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &self.0);
+        }
+    }
+}
+
+struct Probe {
+    point: POINT,
+    started: Instant,
+    receiver: Receiver<Option<PathBuf>>,
+}
+struct App {
+    hwnd: HWND,
+    popup: HWND,
+    tray: Tray,
+    settings: Settings,
+    scale: f32,
+    placed: bool,
+    dragging: bool,
+    key_id: i32,
+    probe: Option<Probe>,
+    overlay: Option<Overlay>,
+}
+impl App {
+    fn register(&mut self, p: Prefs) -> Result<()> {
+        let next = if self.key_id == 10 { 11 } else { 10 };
+        let mut mods = MOD_NOREPEAT | MOD_ALT;
+        if p.use_control {
+            mods |= MOD_CONTROL;
+        }
+        unsafe {
+            ensure!(
+                RegisterHotKey(Some(self.hwnd), next, mods, p.hotkey as u32).is_ok(),
+                "Сочетание {} уже занято. Выберите другое в настройках.",
+                p.shortcut()
+            );
+            if self.key_id != 0 {
+                let _ = UnregisterHotKey(Some(self.hwnd), self.key_id);
+            }
+        }
+        self.key_id = next;
+        Ok(())
+    }
+    fn position(&self) -> POINT {
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut rect);
+        }
+        POINT {
+            x: rect.left,
+            y: rect.top,
+        }
+    }
+    fn timer(&self, id: usize, ms: u32) {
+        unsafe {
+            if ms == 0 {
+                let _ = KillTimer(Some(self.hwnd), id);
+            } else {
+                SetTimer(Some(self.hwnd), id, ms, None);
+            }
+        }
+    }
+    fn draw(&mut self) -> Result<()> {
+        let mut pos = self.position();
+        let point = if self.placed {
+            POINT {
+                x: pos.x + (478. * self.scale) as i32,
+                y: pos.y + (353. * self.scale) as i32,
+            }
+        } else {
+            cursor()
+        };
+        let (area, dpi) = screen(point);
+        let (w, h) = (area.right - area.left, area.bottom - area.top);
+        self.scale = dpi.min(w as f32 / 956.).min(h as f32 / 706.).max(0.5);
+        let canvas = self.settings.render(self.scale)?;
+        let (dx, dy) = (
+            (w - canvas.width as i32).max(0),
+            (h - canvas.height as i32).max(0),
+        );
+        if !self.placed {
+            pos = POINT {
+                x: area.left + dx / 2,
+                y: area.top + dy / 2,
+            };
+            self.placed = true;
+        }
+        pos.x = pos.x.clamp(area.left, area.left + dx);
+        pos.y = pos.y.clamp(area.top, area.top + dy);
+        canvas.present(self.hwnd, pos)
+    }
+    fn show(&mut self) -> Result<()> {
+        self.settings.startup = prefs::startup();
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            self.draw()?;
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        Ok(())
+    }
+    fn hide(&mut self) {
+        self.timer(PREVIEW, 0);
+        self.settings.recording = false;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+    fn close_menu(&mut self) {
+        self.timer(TICK, 0);
+        self.overlay = None;
+    }
+    fn open(&mut self, path: PathBuf, point: POINT, held: bool) -> Result<()> {
+        if self.overlay.is_none() {
+            self.overlay = Some(Overlay::new(
+                self.popup,
+                path,
+                self.settings.prefs,
+                point,
+                held,
+            )?);
+            self.timer(TICK, 16);
+        }
+        Ok(())
+    }
+    fn pick(&mut self) -> Result<()> {
+        if self.overlay.is_none() {
+            if let Some(path) = shell::pick(self.hwnd)? {
+                self.open(path, cursor(), false)?;
+            }
+        }
+        Ok(())
+    }
+    fn probe(&mut self) {
+        if self.probe.is_some() || self.overlay.is_some() || self.settings.recording {
+            return;
+        }
+        let point = cursor();
+        let (tx, receiver) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(shell::hovered(point));
+        });
+        self.probe = Some(Probe {
+            point,
+            receiver,
+            started: Instant::now(),
+        });
+        self.timer(PROBE, 16);
+    }
+    fn check_probe(&mut self) -> Result<()> {
+        let Some(probe) = self.probe.as_ref() else {
+            return Ok(());
+        };
+        let found = match probe.receiver.try_recv() {
+            Err(TryRecvError::Empty) => {
+                if probe.started.elapsed() > Duration::from_millis(1400) {
+                    self.timer(PROBE, 500);
+                }
+                return Ok(());
+            }
+            Ok(file) => file,
+            Err(_) => None,
+        };
+        let point = probe.point;
+        let timely = probe.started.elapsed() < Duration::from_millis(1400);
+        self.probe = None;
+        self.timer(PROBE, 0);
+        if timely && self.overlay.is_none() {
+            if let Some(file) = found {
+                self.open(file, point, overlay::held(self.settings.prefs))?;
+            } else {
+                warn("Наведите курсор на файл в Проводнике или на рабочем столе. Если имена совпадают, включите показ расширений.");
+            }
+        }
+        Ok(())
+    }
+    fn local(&self) -> (f32, f32) {
+        let pos = self.position();
+        let p = cursor();
+        (
+            (p.x - pos.x) as f32 / self.scale,
+            (p.y - pos.y) as f32 / self.scale,
+        )
+    }
+    fn slider(&mut self, x: f32) -> Result<()> {
+        let value = 75 + 5 * ((x - 46.) / 25.).round().clamp(0., 15.) as i32;
+        if self.settings.prefs.scale != value {
+            self.settings.prefs.scale = value;
+            self.draw()?;
+        }
+        Ok(())
+    }
+    fn preview(&mut self) -> Result<()> {
+        let (x, y) = self.local();
+        let s = self.settings.prefs.scale as f32 / 100.;
+        let (x, y) = ((x - 696.) / s, (y - 386.) / s);
+        let wheel = &mut self.settings.wheel;
+        let changed = wheel.hover(x, y, Instant::now());
+        let needs_timeout = wheel.active.is_some_and(|f| f.options().is_some())
+            && (!wheel.options || wheel.hit(x, y).is_none());
+        let delay = if wheel.active.is_some() && wheel.expansion < 1. {
+            16
+        } else if needs_timeout {
+            60
+        } else {
+            0
+        };
+        self.timer(PREVIEW, delay);
+        if changed {
+            self.draw()?;
+        }
+        Ok(())
+    }
+    fn click(&mut self) -> Result<()> {
+        let (x, y) = self.local();
+        let hit = |b| inside(b, x, y);
+        let index = |b: Box2, n: usize| (((x - b[0]) / b[2] * n as f32) as usize).min(n - 1);
+        let mut p = self.settings.prefs;
+        self.settings.recording = false;
+        if hit(CLOSE) {
+            self.hide();
+            return Ok(());
+        }
+        if hit(MIN) {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+            }
+            return Ok(());
+        }
+        if hit(PICK) {
+            return self.pick();
+        }
+        if y < 84. {
+            unsafe {
+                SendMessageW(
+                    self.hwnd,
+                    WM_NCLBUTTONDOWN,
+                    Some(WPARAM(HTCAPTION as usize)),
+                    None,
+                );
+            }
+            return Ok(());
+        }
+        if hit(THEME) {
+            p.theme = [Theme::System, Theme::Light, Theme::Dark][index(THEME, 3)];
+        } else if hit(SAVE) {
+            p.replace_original = index(SAVE, 2) == 1;
+        } else if hit(DEMO) {
+            self.settings.demo = index(DEMO, 3);
+        } else if hit(KEY) {
+            self.settings.recording = true;
+        } else if hit(RESET) {
+            p.scale = 100;
+        } else if hit(SLIDER) {
+            self.dragging = true;
+            unsafe {
+                let _ = SetCapture(self.hwnd);
+            }
+            return self.slider(x);
+        } else if hit([24., 503., 419., 64.]) {
+            prefs::set_startup(!self.settings.startup)?;
+            self.settings.startup = prefs::startup();
+        }
+        if p != self.settings.prefs {
+            p.save()?;
+            self.settings.prefs = p;
+        }
+        self.draw()
+    }
+    fn key(&mut self, k: u32) -> Result<()> {
+        if self.overlay.is_some() {
+            if k == VK_ESCAPE.0 as u32 && !self.busy() {
+                self.close_menu();
+            }
+            return Ok(());
+        }
+        if k == VK_ESCAPE.0 as u32 {
+            if self.settings.recording {
+                self.settings.recording = false;
+                self.draw()?;
+            } else {
+                self.hide();
+            }
+        } else if self.settings.recording && (65..=90).contains(&k) {
+            self.settings.recording = false;
+            let p = Prefs {
+                hotkey: k as u8 as char,
+                use_control: overlay::down(VK_CONTROL.0.into()),
+                ..self.settings.prefs
+            };
+            if p != self.settings.prefs || self.key_id == 0 {
+                if let Err(e) = self.register(p) {
+                    self.draw()?;
+                    return Err(e);
+                }
+                self.settings.prefs = p;
+                p.save()?;
+            }
+            self.draw()?;
+        } else if !self.settings.recording && [VK_LEFT.0 as u32, VK_RIGHT.0 as u32].contains(&k) {
+            let delta = if k == VK_LEFT.0 as u32 { -5 } else { 5 };
+            let p = &mut self.settings.prefs;
+            p.scale = (p.scale + delta).clamp(75, 150);
+            p.save()?;
+            self.draw()?;
+        }
+        Ok(())
+    }
+    fn busy(&self) -> bool {
+        self.overlay.as_ref().is_some_and(Overlay::busy)
+    }
+    fn event(&mut self, msg: &MSG) -> Result<()> {
+        let hwnd = msg.hwnd;
+        let key = msg.wParam.0;
+        match msg.message {
+            SHOW => self.show()?,
+            RESTORE_TRAY if hwnd == self.hwnd => unsafe {
+                let _ = Shell_NotifyIconW(NIM_ADD, &self.tray.0);
+            },
+            REFRESH
+                if hwnd == self.hwnd
+                    && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } =>
+            {
+                self.draw()?
+            }
+            TRAY_CLICK => {
+                let command = match msg.lParam.0 as u32 {
+                    WM_LBUTTONUP => 1,
+                    WM_RBUTTONUP => self.tray.menu()?,
+                    _ => 0,
+                };
+                match command {
+                    1 => self.show()?,
+                    2 => self.pick()?,
+                    3 if self.busy() => warn("Дождитесь завершения конвертации."),
+                    3 => unsafe { PostQuitMessage(0) },
+                    _ => {}
+                }
+            }
+            WM_HOTKEY if key == self.key_id as usize => self.probe(),
+            WM_TIMER if hwnd == self.hwnd => match key {
+                PROBE => self.check_probe()?,
+                TICK => {
+                    if let Some(menu) = &mut self.overlay {
+                        if !menu.tick(cursor())? {
+                            self.close_menu();
+                        }
+                    }
+                }
+                PREVIEW => self.preview()?,
+                _ => {}
+            },
+            CLOSE_WINDOW if hwnd == self.hwnd => self.hide(),
+            LOST_FOCUS | CLOSE_WINDOW | WM_RBUTTONUP if hwnd == self.popup && !self.busy() => {
+                self.close_menu()
+            }
+            WM_LBUTTONUP if hwnd == self.popup => {
+                if let Some(menu) = &mut self.overlay {
+                    if !menu.select(cursor())? {
+                        self.close_menu();
+                    }
+                }
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN
+                if key == 27 || self.settings.recording || msg.message == WM_KEYDOWN =>
+            {
+                self.key(key as u32)?
+            }
+            WM_LBUTTONDOWN if hwnd == self.hwnd => self.click()?,
+            WM_LBUTTONUP if self.dragging => {
+                self.dragging = false;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                self.settings.prefs.save()?;
+            }
+            WM_MOUSEMOVE if hwnd == self.hwnd => {
+                if self.dragging {
+                    self.slider(self.local().0)?;
+                } else if self.settings.demo == 0 {
+                    self.preview()?;
+                }
+            }
+            _ => unsafe {
+                let _ = TranslateMessage(msg);
+                DispatchMessageW(msg);
+            },
+        }
+        Ok(())
+    }
+}
+
+pub fn run() -> Result<()> {
+    let _apt = Apartment::sta()?;
+    let silent = std::env::args_os().any(|a| a == "--tray");
+    unsafe {
+        if let Ok(existing) = FindWindowW(CLASS, None) {
+            if !silent {
+                PostMessageW(Some(existing), SHOW, WPARAM(0), LPARAM(0))?;
+            }
+            return Ok(());
+        }
+        let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+        let icon = LoadIconW(Some(instance), PCWSTR(std::ptr::without_provenance(1)))?;
+        let hwnd = window(instance, icon, false)?;
+        let popup = window(instance, icon, true)?;
+        let prefs = Prefs::load().unwrap_or_else(|e| {
+            warn(&format!("Не удалось прочитать настройки. {e}"));
+            Prefs::default()
+        });
+        TASKBAR.store(
+            RegisterWindowMessageW(w!("TaskbarCreated")),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let mut app = App {
+            hwnd,
+            popup,
+            tray: Tray::new(hwnd, icon)?,
+            settings: Settings::new(prefs),
+            scale: 1.,
+            placed: false,
+            dragging: false,
+            key_id: 0,
+            probe: None,
+            overlay: None,
+        };
+        let registered = app.register(prefs);
+        if !silent {
+            app.show()?;
+        }
+        if let Err(e) = registered {
+            warn(&e.to_string());
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if let Err(e) = app.event(&msg) {
+                if msg.message == WM_TIMER && msg.wParam.0 == TICK {
+                    app.close_menu();
+                }
+                warn(&format!("{e:#}"));
+            }
+        }
+        if app.key_id != 0 {
+            let _ = UnregisterHotKey(Some(hwnd), app.key_id);
+        }
+        drop(app);
+        DestroyWindow(popup)?;
+        DestroyWindow(hwnd)?;
+    }
+    Ok(())
+}

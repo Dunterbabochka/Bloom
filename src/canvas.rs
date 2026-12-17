@@ -1,0 +1,351 @@
+use crate::imaging::{self, Thumbnail};
+use anyhow::{ensure, Result};
+use std::ptr::{null, null_mut};
+use windows::{
+    core::w,
+    Win32::{
+        Foundation::*,
+        Graphics::{
+            Direct2D::{Common::*, *},
+            DirectWrite::*,
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Gdi::*,
+            Imaging::*,
+        },
+        UI::WindowsAndMessaging::*,
+    },
+};
+use windows_numerics::{Matrix3x2, Vector2};
+
+pub type Box2 = [f32; 4];
+pub fn inside([x, y, w, h]: Box2, px: f32, py: f32) -> bool {
+    (x..x + w).contains(&px) && (y..y + h).contains(&py)
+}
+fn rect([x, y, w, h]: Box2) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+fn pt(x: f32, y: f32) -> Vector2 {
+    Vector2 { X: x, Y: y }
+}
+fn rgb(color: u32) -> D2D1_COLOR_F {
+    let [_, r, g, b] = color.to_be_bytes();
+    D2D1_COLOR_F {
+        r: r as f32 / 255.,
+        g: g as f32 / 255.,
+        b: b as f32 / 255.,
+        a: 1.,
+    }
+}
+const FORMAT: D2D1_PIXEL_FORMAT = D2D1_PIXEL_FORMAT {
+    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+};
+
+pub struct Canvas {
+    pub width: u32,
+    pub height: u32,
+    surface: IWICBitmap,
+    factory: ID2D1Factory,
+    write: IDWriteFactory,
+    rt: ID2D1RenderTarget,
+}
+impl Canvas {
+    pub fn new(width: f32, height: f32, scale: f32) -> Result<Self> {
+        let (width, height) = (
+            (width * scale).ceil() as u32,
+            (height * scale).ceil() as u32,
+        );
+        unsafe {
+            let surface = imaging::factory()?.CreateBitmap(
+                width,
+                height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnLoad,
+            )?;
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let write = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                pixelFormat: FORMAT,
+                dpiX: 96. * scale,
+                dpiY: 96. * scale,
+                ..Default::default()
+            };
+            let rt = factory.CreateWicBitmapRenderTarget(&surface, &props)?;
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            rt.BeginDraw();
+            rt.Clear(None);
+            Ok(Self {
+                width,
+                height,
+                surface,
+                factory,
+                write,
+                rt,
+            })
+        }
+    }
+    pub fn finish(&self) -> Result<()> {
+        unsafe {
+            self.rt.EndDraw(None, None)?;
+        }
+        Ok(())
+    }
+    pub fn transform(&self, x: f32, y: f32, s: f32) {
+        unsafe {
+            self.rt.SetTransform(&Matrix3x2 {
+                M11: s,
+                M22: s,
+                M31: x,
+                M32: y,
+                ..Default::default()
+            })
+        }
+    }
+    fn brush(&self, c: u32) -> Result<ID2D1SolidColorBrush> {
+        Ok(unsafe { self.rt.CreateSolidColorBrush(&rgb(c), None)? })
+    }
+    fn gradient(&self, [x, y, w, h]: Box2, colors: [u32; 2]) -> Result<ID2D1LinearGradientBrush> {
+        unsafe {
+            let stops = self.rt.CreateGradientStopCollection(
+                &[
+                    D2D1_GRADIENT_STOP {
+                        position: 0.,
+                        color: rgb(colors[0]),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.,
+                        color: rgb(colors[1]),
+                    },
+                ],
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            Ok(self.rt.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: pt(x, y),
+                    endPoint: pt(x + w, y + h),
+                },
+                None,
+                &stops,
+            )?)
+        }
+    }
+    pub fn panel(&self, b: Box2, r: f32, colors: [u32; 2], line: u32) -> Result<()> {
+        let shape = D2D1_ROUNDED_RECT {
+            rect: rect(b),
+            radiusX: r,
+            radiusY: r,
+        };
+        unsafe {
+            self.rt
+                .FillRoundedRectangle(&shape, &self.gradient(b, colors)?);
+            if line != 0 {
+                self.rt
+                    .DrawRoundedRectangle(&shape, &self.brush(line)?, 1., None);
+            }
+        }
+        Ok(())
+    }
+    pub fn line(&self, points: &[(f32, f32)], width: f32, color: u32) -> Result<()> {
+        let brush = self.brush(color)?;
+        for p in points.windows(2) {
+            unsafe {
+                self.rt
+                    .DrawLine(pt(p[0].0, p[0].1), pt(p[1].0, p[1].1), &brush, width, None);
+            }
+        }
+        Ok(())
+    }
+    pub fn text(
+        &self,
+        b: Box2,
+        text: &str,
+        size: f32,
+        color: u32,
+        center: bool,
+        bold: bool,
+    ) -> Result<()> {
+        unsafe {
+            let format = self.write.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                if bold {
+                    DWRITE_FONT_WEIGHT_BOLD
+                } else {
+                    DWRITE_FONT_WEIGHT_NORMAL
+                },
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("ru-RU"),
+            )?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            if center {
+                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            }
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            self.rt.DrawText(
+                &text.encode_utf16().collect::<Vec<_>>(),
+                &format,
+                &rect(b),
+                &self.brush(color)?,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        Ok(())
+    }
+    pub fn petal(&self, x: f32, y: f32, expansion: f32, colors: [u32; 2], edge: u32) -> Result<()> {
+        let s = 1. + 0.09 * expansion;
+        let p = |a: f32, b: f32| {
+            let d = 63. + 6. * expansion + (a - 42.) * s;
+            pt(d * x - (b - 40.) * s * y, d * y + (b - 40.) * s * x)
+        };
+        unsafe {
+            let path = self.factory.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            sink.BeginFigure(p(1., 40.), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                point1: p(1., 30.),
+                point2: p(14., 23.),
+            });
+            sink.AddLine(p(48., 5.));
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: p(69., -6.),
+                point2: p(83., 11.),
+                point3: p(83., 40.),
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: p(83., 69.),
+                point2: p(69., 86.),
+                point3: p(48., 75.),
+            });
+            sink.AddLine(p(14., 57.));
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                point1: p(1., 50.),
+                point2: p(1., 40.),
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            self.rt.FillGeometry(
+                &path,
+                &self.gradient([x * 63. - 16., y * 63. - 40., 32., 80.], colors)?,
+                None,
+            );
+            self.rt.DrawGeometry(&path, &self.brush(edge)?, 1.4, None);
+        }
+        Ok(())
+    }
+    pub fn thumbnail(&self, img: &Thumbnail) -> Result<()> {
+        ensure!(
+            img.data.len() == (img.width * img.height * 4) as usize,
+            "Неверная миниатюра"
+        );
+        unsafe {
+            let bitmap = self.rt.CreateBitmap(
+                D2D_SIZE_U {
+                    width: img.width,
+                    height: img.height,
+                },
+                Some(img.data.as_ptr().cast()),
+                img.width * 4,
+                &D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: FORMAT,
+                    dpiX: 96.,
+                    dpiY: 96.,
+                },
+            )?;
+            let brush = self.rt.CreateBitmapBrush(&bitmap, None, None)?;
+            let s = 48. / img.width.min(img.height) as f32;
+            brush.SetTransform(&Matrix3x2 {
+                M11: s,
+                M22: s,
+                M31: -(img.width as f32) * s / 2.,
+                M32: -(img.height as f32) * s / 2.,
+                ..Default::default()
+            });
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(0., 0.),
+                    radiusX: 23.,
+                    radiusY: 23.,
+                },
+                &brush,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn present(&self, hwnd: HWND, pos: POINT) -> Result<()> {
+        let size = SIZE {
+            cx: self.width as i32,
+            cy: self.height as i32,
+        };
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size.cx,
+                biHeight: -size.cy,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            let mut bits = null_mut();
+            let bmp = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let dc = CreateCompatibleDC(None);
+            let previous = SelectObject(dc, bmp.into());
+            let result = (|| -> Result<()> {
+                // The top-down DIB and the WIC target have the same premultiplied BGRA layout.
+                let pixels = std::slice::from_raw_parts_mut(
+                    bits.cast(),
+                    (self.width * self.height * 4) as usize,
+                );
+                self.surface.CopyPixels(null(), self.width * 4, pixels)?;
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                UpdateLayeredWindow(
+                    hwnd,
+                    None,
+                    Some(&pos),
+                    Some(&size),
+                    Some(dc),
+                    Some(&POINT::default()),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )?;
+                Ok(())
+            })();
+            SelectObject(dc, previous);
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(bmp.into());
+            result
+        }
+    }
+
+    #[cfg(test)]
+    pub fn pixels(&self) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; (self.width * self.height * 4) as usize];
+        unsafe {
+            self.surface
+                .CopyPixels(null(), self.width * 4, &mut bytes)?
+        }
+        for p in bytes.as_chunks_mut::<4>().0 {
+            p.swap(0, 2)
+        }
+        Ok(bytes)
+    }
+}

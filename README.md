@@ -1,12 +1,8 @@
-![Bloom — конвертер файлов для Windows. Alt + Q над файлом открывает меню форматов](docs/design/bloom.png)
+# Bloom для Windows
 
-<p align="center">
-  <strong><a href="https://github.com/Dunterbabochka/Bloom/releases/latest/download/Bloom-win-x64.zip">Скачать Bloom для Windows x64 ↓</a></strong>
-  &nbsp; · &nbsp; <a href="https://github.com/Dunterbabochka/Bloom/releases">Все версии</a>
-  &nbsp; · &nbsp; <a href="#форматы">Форматы</a>
-  &nbsp; · &nbsp; <a href="#сборка">Сборка</a>
-  &nbsp; · &nbsp; <a href="LICENSE">Лицензия</a>
-</p>
+В `main` разрабатывается **Bloom 0.3.0-alpha.1 на Rust**. Версия использует Win32, Direct2D, DirectWrite, WIC и мультимедийные компоненты Windows. Для запуска достаточно `Bloom.exe`.
+
+[Стабильная версия 0.2.2 на C#](https://github.com/Dunterbabochka/Bloom/tree/csharp) и [опубликованные сборки](https://github.com/Dunterbabochka/Bloom/releases) доступны отдельно. Скриншоты в репозитории показывают дизайн 0.2.2. В Rust отличаются некоторые значки, фон предпросмотра, анимации и поведение окна на маленьких экранах.
 
 **Bloom** меняет формат изображения или аудиозаписи прямо в Проводнике и на рабочем столе. Наведите курсор на `Фото.jpg`, зажмите <kbd>Alt</kbd> + <kbd>Q</kbd>, переведите курсор на **PNG** и отпустите клавиши. Рядом появится `Фото.png`.
 
@@ -14,9 +10,9 @@
 
 ## Быстрый старт
 
-**Подойдут Windows 10 версии 2004 и новее или Windows 11, x64.** Среда .NET уже входит в сборку.
+**Подойдут Windows 10 версии 2004 и новее или Windows 11, x64.** Для работы Alt + Q завершите другие копии Bloom через меню трея или выберите другое сочетание.
 
-1. [Скачайте ZIP](https://github.com/Dunterbabochka/Bloom/releases/latest/download/Bloom-win-x64.zip), распакуйте в постоянную папку и запустите `Bloom.exe`.
+1. [Соберите приложение](#сборка) и запустите `dist\rust\Bloom.exe`. Если уже есть архив `Bloom-rust-win-x64.zip`, распакуйте его и запустите `Bloom.exe`.
 2. В окне настроек нажмите **«Выбрать файл»** и щёлкните по нужному формату. Так можно попробовать Bloom без горячих клавиш.
 3. Закройте настройки крестиком. Bloom останется в трее и будет реагировать на <kbd>Alt</kbd> + <kbd>Q</kbd>. Выделять файл заранее не нужно.
 
@@ -39,11 +35,6 @@ Bloom принимает однокадровые изображения до 80
 
 ## Настройки
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/design/settings-dark.png">
-  <img src="docs/design/settings-light.png" alt="Настройки Bloom с предпросмотром меню для JPG, выбором темы, масштаба и режима сохранения" width="100%">
-</picture>
-
 <p align="center">
   <a href="docs/design/settings-light.png">Светлая тема</a> &nbsp; · &nbsp;
   <a href="docs/design/settings-dark.png">Тёмная тема</a>
@@ -62,9 +53,9 @@ Bloom принимает однокадровые изображения до 80
 
 Нажмите на синий цветок рядом с часами или запустите `Bloom.exe` повторно. Правый щелчок по значку открывает меню с командой «Выход». Кнопка «−» сворачивает настройки на панель задач, а крестик выгружает окно из памяти и оставляет Bloom в трее.
 
-Автозапуск по умолчанию выключен. Переключатель «Запускать вместе с Windows» добавляет запись `BloomConverter` в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Параметр `--tray` запускает Bloom без окна. При переносе программы выключите автозапуск и включите его снова из новой папки.
+Автозапуск по умолчанию выключен. Переключатель «Запускать вместе с Windows» добавляет запись `BloomConverterRust` в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Параметр `--tray` запускает Bloom без окна. При переносе программы выключите автозапуск и включите его снова из новой папки.
 
-Настройки хранятся в `%LOCALAPPDATA%\BloomConverter\settings.json`.
+Настройки хранятся в `%LOCALAPPDATA%\BloomConverter\settings-rust.json`. Настройки и автозапуск версии на C# сохраняются отдельно.
 
 </details>
 
@@ -77,32 +68,29 @@ Bloom проверяет файл под курсором и игнорируе�
 
 ## Сборка
 
-Для сборки из исходников нужны Windows x64 и [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0). При первой сборке NuGet загружает необходимые компоненты. Откройте PowerShell в корне проекта.
+Нужны Windows x64 и стабильный Rust. Для MSVC используйте Developer PowerShell с Visual Studio C++ Build Tools и Windows SDK (`rc.exe`, `link.exe`). Для GNU нужны MinGW-w64 и binutils (`as.exe`, `dlltool.exe`, `windres.exe`). При первой сборке Cargo загружает зависимости из crates.io.
 
 ```powershell
-dotnet build Bloom.slnx -c Release -m:1
-dotnet run --project tests/Bloom.Checks -c Release
-.\publish.ps1
+.\publish.ps1 -Test -Archive
 ```
 
-Скрипт создаёт `dist\Bloom.exe`. Если запускаете сборку повторно, сначала завершите предыдущую копию через «Выход» в трее. Команда `.\publish.ps1 -Archive` собирает ZIP для Windows x64 и записывает рядом файл с контрольной суммой SHA-256.
+Скрипт запускает автоматические тесты, собирает `dist\rust\Bloom.exe` и упаковывает его вместе с лицензиями в `dist\rust\Bloom-rust-win-x64.zip`. Контрольная сумма SHA-256 находится рядом. Без параметров `-Test` и `-Archive` скрипт собирает только EXE. Перед повторной сборкой закройте запущенную копию через «Выход» в трее.
 
-<details>
-<summary><strong>Проверки и документация</strong></summary>
-
-[Автоматические проверки](tests/Bloom.Checks/Program.cs) работают с временными файлами, имитируют перенос в корзину и не меняют автозапуск. Чтобы сохранить снимки обеих тем, передайте папку вывода последним аргументом.
+### Проверки для разработчиков
 
 ```powershell
-dotnet run --project tests/Bloom.Checks -c Release -- .build/preview
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --release -- --include-ignored --test-threads=1 --nocapture
 ```
 
-Для интерактивных проверок вместо пути передайте `--motion-check` (оставьте окно на переднем плане), `--drag-check` (перетащите окно за заголовок) или `--wheel-check` (выберите JPG).
+Последняя команда также показывает меню Win32 и открывает временную папку в Проводнике. Для проверки файла под курсором оставьте окно Проводника видимым. Если другое окно закрывает картинку, тест проверит распознавание вкладки и защиту от выбора перекрытого файла. Тесты имитируют перенос в корзину и не меняют автозапуск.
 
-- [Идея проекта](docs/idea.md) и [код приложения](src/Bloom)
-- [Интерфейс](docs/design/interface.md), [анимации](docs/design/motion.md) и [замеры производительности](docs/design/performance.md)
-- [Ранний макет](docs/preview/index.html) можно открыть локально в браузере. Он работает с демонстрационными данными.
+Для сохранения снимков тем задайте `BLOOM_RENDER_DIR` с путём к существующей папке и выполните `cargo test view::renders`.
 
-</details>
+- [Точка входа](src/main.rs), [интеграция с Windows](src/app.rs) и [Проводник](src/shell.rs)
+- [Конвертация](src/convert.rs), [изображения](src/imaging.rs) и [звук](src/audio.rs)
+- [Дизайн версии 0.2.2](docs/design/interface.md) и [ранний макет](docs/preview/index.html)
 
 ## Лицензия
 

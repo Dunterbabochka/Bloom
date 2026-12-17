@@ -8,6 +8,9 @@
     <ApplicationIcon>Bloom.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Version>0.2.2</Version>
+    <Authors>Dunterbabochka</Authors>
+    <Copyright>Copyright © 2026 Dunterbabochka. All rights reserved.</Copyright>
+    <RepositoryUrl>https://github.com/Dunterbabochka/Bloom</RepositoryUrl>
     <Description>Bloom — локальный конвертер</Description>
     <!-- WPF initializes DPI awareness through its manifest. Forms only hosts the tray icon. -->
     <NoWarn>$(NoWarn);WFO0003</NoWarn>

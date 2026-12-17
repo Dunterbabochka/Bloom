@@ -7,3 +7,12 @@ dist/
 .build/
 /docs/concepts/
 /docs/**/*.png
+!/docs/design/settings-dark.png
+!/docs/design/settings-light.png
+!/docs/design/bloom.png
+*.pfx
+*.snk
+*.p12
+.env
+.env.*
+!.env.example

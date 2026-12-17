@@ -2,6 +2,7 @@ use crate::{
     canvas::Canvas,
     convert::{self, Format, Output},
     imaging::{self, Thumbnail},
+    motion::{fraction, out},
     prefs::Prefs,
     view,
     wheel::Wheel,
@@ -12,7 +13,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicU8, Ordering},
-        mpsc::{channel, Receiver},
+        mpsc::{channel, Receiver, TryRecvError},
         Arc,
     },
     thread,
@@ -24,7 +25,7 @@ use windows::Win32::{
 };
 
 pub struct Overlay {
-    pub hwnd: HWND,
+    hwnd: HWND,
     path: PathBuf,
     prefs: Prefs,
     wheel: Wheel,
@@ -35,16 +36,82 @@ pub struct Overlay {
     thumbnail: Option<Thumbnail>,
     loading: Receiver<Thumbnail>,
     state: State,
+    started: Instant,
+    last: Option<Frame>,
 }
+
 enum State {
     Menu,
+    Closing(f32),
     Working {
+        from: f32,
         progress: Arc<AtomicU8>,
-        shown: u8,
         label: String,
         result: Receiver<Result<Output>>,
     },
-    Done(String, Instant),
+    Done(String),
+}
+
+// The timer still checks keyboard release, but a stationary menu, a paused
+// encoder or a completed check mark doesn't require another Direct2D frame.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Frame {
+    Flower(f32),
+    Status {
+        value: u8,
+        reveal: f32,
+        opacity: f32,
+    },
+    Blank,
+}
+
+fn opening(elapsed: Duration, animate: bool) -> f32 {
+    if animate {
+        0.08 + 0.92 * out(fraction(elapsed, 170))
+    } else {
+        1.
+    }
+}
+
+fn closing(from: f32, elapsed: Duration, animate: bool) -> f32 {
+    if animate {
+        from * (1. - fraction(elapsed, 120).powi(2))
+    } else {
+        0.
+    }
+}
+
+fn working(from: f32, elapsed: Duration, value: u8, animate: bool) -> Frame {
+    let remaining = closing(from, elapsed, animate);
+    if remaining > 0. {
+        return Frame::Flower(remaining);
+    }
+    let Some(visible) = elapsed.checked_sub(Duration::from_millis(300)) else {
+        return Frame::Blank;
+    };
+    let reveal = if animate {
+        out(fraction(visible, 120))
+    } else {
+        1.
+    };
+    Frame::Status {
+        value,
+        reveal,
+        opacity: reveal,
+    }
+}
+
+fn done(elapsed: Duration, animate: bool) -> Option<Frame> {
+    let hold = Duration::from_millis(1500);
+    let fade = elapsed.saturating_sub(hold);
+    if elapsed >= hold && (!animate || fade >= Duration::from_millis(150)) {
+        return None;
+    }
+    Some(Frame::Status {
+        value: 100,
+        reveal: if animate { fraction(elapsed, 180) } else { 1. },
+        opacity: 1. - fraction(fade, 150).powi(2),
+    })
 }
 
 pub fn down(key: u32) -> bool {
@@ -74,7 +141,7 @@ impl Overlay {
                 }
             });
         }
-        let menu = Self {
+        let mut menu = Self {
             hwnd,
             path,
             prefs,
@@ -86,34 +153,92 @@ impl Overlay {
             thumbnail: None,
             loading,
             state: State::Menu,
+            started: Instant::now(),
+            last: None,
         };
-        menu.draw()?;
+        menu.present(Frame::Flower(opening(Duration::ZERO, menu.wheel.animate)))?;
+        menu.started = Instant::now();
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         }
         Ok(menu)
     }
-    fn draw(&self) -> Result<()> {
+
+    fn present(&mut self, frame: Frame) -> Result<()> {
+        if self.last == Some(frame) {
+            return Ok(());
+        }
         let c = Canvas::new(300., 300., self.scale)?;
         c.transform(150., 150., 1.);
         let dark = self.prefs.dark();
-        match &self.state {
-            State::Menu => view::wheel(&c, &self.wheel, dark, self.thumbnail.as_ref())?,
-            State::Working { shown, label, .. } => view::status(&c, *shown, label, dark)?,
-            State::Done(label, _) => view::status(&c, 100, label, dark)?,
+        if matches!(self.state, State::Menu) {
+            c.input_area(self.wheel.targets.len() > 1, self.wheel.options)?;
+        }
+        match frame {
+            Frame::Flower(reveal) => {
+                view::wheel(&c, &self.wheel, dark, self.thumbnail.as_ref(), reveal)?
+            }
+            Frame::Status {
+                value,
+                reveal,
+                opacity,
+            } => {
+                let label = match &self.state {
+                    State::Working { label, .. } | State::Done(label) => label,
+                    _ => unreachable!(),
+                };
+                c.opacity(opacity, || view::status(&c, value, label, dark, reveal))?;
+            }
+            Frame::Blank => {}
         }
         c.finish()?;
-        c.present(self.hwnd, self.pos)
+        c.present(self.hwnd, self.pos)?;
+        self.last = Some(frame);
+        Ok(())
     }
+
     pub fn busy(&self) -> bool {
         matches!(self.state, State::Working { .. })
     }
+
     fn local(&self, p: POINT) -> (f32, f32) {
         (
             (p.x - self.pos.x) as f32 / self.scale - 150.,
             (p.y - self.pos.y) as f32 / self.scale - 150.,
         )
+    }
+
+    fn ignore_mouse(&self, ignore: bool) {
+        // The popup is reused. Only the selector owns pointer input.
+        unsafe {
+            let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let flag = WS_EX_TRANSPARENT.0 as isize;
+            let updated = if ignore { style | flag } else { style & !flag };
+            if style != updated {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, updated);
+            }
+        }
+    }
+
+    fn begin_exit(&mut self) -> f32 {
+        self.ignore_mouse(true);
+        self.started = Instant::now();
+        match self.last {
+            Some(Frame::Flower(t)) => t,
+            _ => 1.,
+        }
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        match self.state {
+            State::Working { .. } | State::Closing(_) => true,
+            State::Menu if self.wheel.animate => {
+                self.state = State::Closing(self.begin_exit());
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn select(&mut self, point: POINT) -> Result<bool> {
@@ -122,7 +247,7 @@ impl Overlay {
         }
         let (x, y) = self.local(point);
         let Some((target, preset)) = self.wheel.hit(x, y) else {
-            return Ok(false);
+            return Ok(self.cancel());
         };
         let (tx, result) = channel();
         let progress = Arc::new(AtomicU8::new(0));
@@ -130,12 +255,12 @@ impl Overlay {
         let path = self.path.clone();
         let replace = self.prefs.replace_original;
         self.state = State::Working {
+            from: self.begin_exit(),
             progress,
-            shown: 0,
             label: format!("{} → {}", self.wheel.source.name(), target.name()),
             result,
         };
-        self.draw()?;
+        // Start encoding immediately, independently of the closing animation.
         thread::spawn(move || {
             let _ = tx.send(Apartment::mta().and_then(|_apt| {
                 convert::run(&path, target, preset, replace, |v| {
@@ -145,31 +270,42 @@ impl Overlay {
         });
         Ok(true)
     }
+
     pub fn tick(&mut self, point: POINT) -> Result<bool> {
-        let (x, y) = self.local(point);
-        match &mut self.state {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.started);
+        let animate = self.wheel.animate;
+        let frame = match &self.state {
             State::Menu => {
                 if down(VK_ESCAPE.0.into()) || down(VK_RBUTTON.0.into()) {
-                    return Ok(false);
+                    return Ok(self.cancel());
                 }
                 if self.held && !held(self.prefs) {
                     if (point.x - self.origin.x).abs() < 5 && (point.y - self.origin.y).abs() < 5 {
-                        return Ok(false);
+                        return Ok(self.cancel());
                     }
                     return self.select(point);
                 }
-                let mut changed = self.wheel.hover(x, y, Instant::now());
+                let (x, y) = self.local(point);
+                if self.wheel.hover(x, y, now) {
+                    self.last = None;
+                }
                 if let Ok(img) = self.loading.try_recv() {
                     self.thumbnail = Some(img);
-                    changed = true;
+                    self.last = None;
                 }
-                if changed {
-                    self.draw()?;
+                Frame::Flower(opening(elapsed, animate))
+            }
+            State::Closing(from) => {
+                let reveal = closing(*from, elapsed, animate);
+                if reveal <= 0. {
+                    return Ok(false);
                 }
+                Frame::Flower(reveal)
             }
             State::Working {
+                from,
                 progress,
-                shown,
                 result,
                 ..
             } => match result.try_recv() {
@@ -182,26 +318,26 @@ impl Overlay {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .into_owned(),
-                        Instant::now(),
                     );
-                    self.draw()?;
                     if let Some(msg) = output.warning {
                         crate::app::warn(&msg);
                     }
+                    self.started = Instant::now();
+                    done(Duration::ZERO, animate).unwrap()
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    anyhow::bail!("Поток конвертации завершился.")
-                }
-                Err(_) => {
-                    let value = progress.load(Ordering::Relaxed);
-                    if value != *shown {
-                        *shown = value;
-                        self.draw()?;
-                    }
+                Err(TryRecvError::Disconnected) => anyhow::bail!("Поток конвертации завершился."),
+                Err(TryRecvError::Empty) => {
+                    working(*from, elapsed, progress.load(Ordering::Relaxed), animate)
                 }
             },
-            State::Done(_, time) => return Ok(time.elapsed() < Duration::from_millis(1500)),
-        }
+            State::Done(_) => {
+                let Some(frame) = done(elapsed, animate) else {
+                    return Ok(false);
+                };
+                frame
+            }
+        };
+        self.present(frame)?;
         Ok(true)
     }
 }
@@ -210,5 +346,36 @@ impl Drop for Overlay {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+        self.ignore_mouse(false);
     }
+}
+
+#[test]
+fn transition_timing() {
+    let ms = Duration::from_millis;
+    assert!(opening(ms(0), true) < opening(ms(85), true));
+    assert_eq!(opening(ms(170), true), 1.);
+    assert_eq!(opening(ms(0), false), 1.);
+    assert_eq!(closing(0.5, ms(0), true), 0.5);
+    assert_eq!(closing(1., ms(120), true), 0.);
+    assert_eq!(working(1., ms(299), 5, true), Frame::Blank);
+    assert_eq!(
+        working(1., ms(450), 42, true),
+        Frame::Status {
+            value: 42,
+            reveal: 1.,
+            opacity: 1.
+        }
+    );
+    assert_eq!(
+        done(ms(90), true),
+        Some(Frame::Status {
+            value: 100,
+            reveal: 0.5,
+            opacity: 1.
+        })
+    );
+    assert!(done(ms(1550), true).is_some());
+    assert!(done(ms(1650), true).is_none());
+    assert!(done(ms(1500), false).is_none());
 }

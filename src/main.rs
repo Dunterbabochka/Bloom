@@ -3,6 +3,7 @@ mod audio;
 mod canvas;
 mod convert;
 mod imaging;
+mod motion;
 mod prefs;
 mod shell;
 mod view;

@@ -106,6 +106,114 @@ impl Canvas {
             })
         }
     }
+    pub fn zoom(&self, scale: f32, paint: impl FnOnce() -> Result<()>) -> Result<()> {
+        if scale == 1. {
+            return paint();
+        }
+        unsafe {
+            let mut original = Matrix3x2::default();
+            self.rt.GetTransform(&mut original);
+            self.transform(original.M31, original.M32, original.M11 * scale);
+            let result = paint();
+            self.rt.SetTransform(&original);
+            result
+        }
+    }
+
+    // Zero alpha lets the mouse reach Explorer through a layered window.
+    // The tiny backing belongs only to the live selector, outside its fade layer.
+    pub fn input_area(&self, multiple: bool, options: bool) -> Result<()> {
+        unsafe {
+            let brush = self.rt.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    a: 1. / 255.,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            if multiple {
+                self.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(0., 0.),
+                        radiusX: 106.,
+                        radiusY: 106.,
+                    },
+                    &brush,
+                );
+            } else {
+                self.rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect([-40., -105., 80., 129.]),
+                        radiusX: 30.,
+                        radiusY: 30.,
+                    },
+                    &brush,
+                );
+            }
+            if options {
+                self.rt
+                    .FillRectangle(&rect([-139., crate::wheel::STRIP_TOP, 278., 74.]), &brush);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn opacity(&self, alpha: f32, paint: impl FnOnce() -> Result<()>) -> Result<()> {
+        if alpha >= 1. {
+            return paint();
+        }
+        if alpha <= 0. {
+            return Ok(());
+        }
+        unsafe {
+            let layer = self.rt.CreateLayer(None)?;
+            let params = D2D1_LAYER_PARAMETERS {
+                contentBounds: rect([-2048., -2048., 4096., 4096.]),
+                opacity: alpha,
+                ..Default::default()
+            };
+            self.rt.PushLayer(&params, &layer);
+            let result = paint();
+            self.rt.PopLayer();
+            result
+        }
+    }
+
+    // Snapshot once for each settings transition. Only transform the bitmap
+    // while moving, without laying out the text again on each timer tick.
+    pub fn snapshot(&self) -> Result<ID2D1Bitmap> {
+        Ok(unsafe { self.rt.CreateBitmapFromWicBitmap(&self.surface, None)? })
+    }
+    pub fn draw_snapshot(
+        &self,
+        bitmap: &ID2D1Bitmap,
+        scale: f32,
+        down: f32,
+        alpha: f32,
+    ) -> Result<()> {
+        unsafe {
+            let size = self.rt.GetSize();
+            let (w, h) = (size.width, size.height);
+            let b = rect([
+                w * (1. - scale) / 2.,
+                h * ((1. - scale) / 2. + down),
+                w * scale,
+                h * scale,
+            ]);
+            self.rt.BeginDraw();
+            self.transform(0., 0., 1.);
+            self.rt.Clear(None);
+            self.rt.DrawBitmap(
+                bitmap,
+                Some(&b),
+                alpha,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+            self.finish()
+        }
+    }
+
     fn brush(&self, c: u32) -> Result<ID2D1SolidColorBrush> {
         Ok(unsafe { self.rt.CreateSolidColorBrush(&rgb(c), None)? })
     }
@@ -201,7 +309,7 @@ impl Canvas {
         Ok(())
     }
     pub fn petal(&self, x: f32, y: f32, expansion: f32, colors: [u32; 2], edge: u32) -> Result<()> {
-        let s = 1. + 0.09 * expansion;
+        let s = 1. + 0.12 * expansion;
         let p = |a: f32, b: f32| {
             let d = 63. + 6. * expansion + (a - 42.) * s;
             pt(d * x - (b - 40.) * s * y, d * y + (b - 40.) * s * x)

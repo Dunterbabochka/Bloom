@@ -24,6 +24,8 @@ use windows::{
 
 #[cfg(test)]
 mod tests;
+mod transition;
+use transition::{Destination, Slide};
 const CLASS: PCWSTR = w!("Bloom.Rust.Settings");
 const TRAY: u32 = WM_APP + 10;
 const TRAY_CLICK: u32 = WM_APP + 11;
@@ -36,6 +38,9 @@ static TASKBAR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 const TICK: usize = 1;
 const PREVIEW: usize = 2;
 const PROBE: usize = 3;
+const SLIDE: usize = 4;
+const MINIMIZE: u32 = WM_APP + 17;
+const RESTORED: u32 = WM_APP + 18;
 
 pub fn warn(text: &str) {
     unsafe {
@@ -74,6 +79,11 @@ pub fn screen(point: POINT) -> (RECT, f32) {
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let event = match msg {
         WM_CLOSE => CLOSE_WINDOW,
+        WM_SYSCOMMAND if wp.0 as u32 & 0xfff0 == SC_MINIMIZE => MINIMIZE,
+        WM_SIZE if wp.0 as u32 == SIZE_RESTORED => {
+            let _ = PostMessageW(Some(hwnd), RESTORED, wp, lp);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         TRAY => TRAY_CLICK,
         n if n >= 0xc000 && n == TASKBAR.load(std::sync::atomic::Ordering::Relaxed) => RESTORE_TRAY,
         WM_ACTIVATE if wp.0 & 0xffff == 0 => LOST_FOCUS,
@@ -194,6 +204,9 @@ struct App {
     settings: Settings,
     scale: f32,
     placed: bool,
+    minimized: bool,
+    slide: Option<Slide>,
+    demo_start: Option<Instant>,
     dragging: bool,
     key_id: i32,
     probe: Option<Probe>,
@@ -238,7 +251,7 @@ impl App {
             }
         }
     }
-    fn draw(&mut self) -> Result<()> {
+    fn layout(&mut self) -> Result<(crate::canvas::Canvas, POINT)> {
         let mut pos = self.position();
         let point = if self.placed {
             POINT {
@@ -265,25 +278,17 @@ impl App {
         }
         pos.x = pos.x.clamp(area.left, area.left + dx);
         pos.y = pos.y.clamp(area.top, area.top + dy);
+        Ok((canvas, pos))
+    }
+    fn draw(&mut self) -> Result<()> {
+        let (canvas, pos) = self.layout()?;
         canvas.present(self.hwnd, pos)
     }
-    fn show(&mut self) -> Result<()> {
-        self.settings.startup = prefs::startup();
-        unsafe {
-            if IsIconic(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+    fn cancel_menu(&mut self) {
+        if let Some(menu) = &mut self.overlay {
+            if !menu.cancel() {
+                self.close_menu();
             }
-            self.draw()?;
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(self.hwnd);
-        }
-        Ok(())
-    }
-    fn hide(&mut self) {
-        self.timer(PREVIEW, 0);
-        self.settings.recording = false;
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
     }
     fn close_menu(&mut self) {
@@ -357,7 +362,7 @@ impl App {
     fn local(&self) -> (f32, f32) {
         let pos = self.position();
         let p = cursor();
-        (
+        self.slide_coords(
             (p.x - pos.x) as f32 / self.scale,
             (p.y - pos.y) as f32 / self.scale,
         )
@@ -371,6 +376,27 @@ impl App {
         Ok(())
     }
     fn preview(&mut self) -> Result<()> {
+        if self.slide.is_some() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if let Some(start) = self.demo_start {
+            let t = crate::motion::fraction(now.duration_since(start), 180);
+            self.settings.demo_progress = if self.settings.demo == 2 {
+                t
+            } else {
+                crate::motion::out(t)
+            };
+            if t >= 1. {
+                self.demo_start = None;
+                self.timer(PREVIEW, 0);
+            }
+            return self.draw();
+        }
+        if self.settings.demo != 0 {
+            self.timer(PREVIEW, 0);
+            return Ok(());
+        }
         let (x, y) = self.local();
         let s = self.settings.prefs.scale as f32 / 100.;
         let (x, y) = ((x - 696.) / s, (y - 386.) / s);
@@ -378,7 +404,7 @@ impl App {
         let changed = wheel.hover(x, y, Instant::now());
         let needs_timeout = wheel.active.is_some_and(|f| f.options().is_some())
             && (!wheel.options || wheel.hit(x, y).is_none());
-        let delay = if wheel.active.is_some() && wheel.expansion < 1. {
+        let delay = if wheel.moving() {
             16
         } else if needs_timeout {
             60
@@ -398,15 +424,12 @@ impl App {
         let mut p = self.settings.prefs;
         self.settings.recording = false;
         if hit(CLOSE) {
-            self.hide();
-            return Ok(());
+            return self.hide(Destination::Tray);
         }
         if hit(MIN) {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
-            }
-            return Ok(());
+            return self.hide(Destination::Taskbar);
         }
+        self.finish_opening()?;
         if hit(PICK) {
             return self.pick();
         }
@@ -427,6 +450,16 @@ impl App {
             p.replace_original = index(SAVE, 2) == 1;
         } else if hit(DEMO) {
             self.settings.demo = index(DEMO, 3);
+            self.settings.wheel = crate::wheel::Wheel::new(crate::convert::Format::Jpg);
+            if self.settings.wheel.animate {
+                self.demo_start = Some(Instant::now());
+                self.settings.demo_progress = 0.;
+                self.timer(PREVIEW, 16);
+            } else {
+                self.demo_start = None;
+                self.settings.demo_progress = 1.;
+                self.timer(PREVIEW, 0);
+            }
         } else if hit(KEY) {
             self.settings.recording = true;
         } else if hit(RESET) {
@@ -450,7 +483,7 @@ impl App {
     fn key(&mut self, k: u32) -> Result<()> {
         if self.overlay.is_some() {
             if k == VK_ESCAPE.0 as u32 && !self.busy() {
-                self.close_menu();
+                self.cancel_menu();
             }
             return Ok(());
         }
@@ -459,7 +492,7 @@ impl App {
                 self.settings.recording = false;
                 self.draw()?;
             } else {
-                self.hide();
+                self.hide(Destination::Tray)?;
             }
         } else if self.settings.recording && (65..=90).contains(&k) {
             self.settings.recording = false;
@@ -494,6 +527,14 @@ impl App {
         let key = msg.wParam.0;
         match msg.message {
             SHOW => self.show()?,
+            MINIMIZE if hwnd == self.hwnd => self.hide(Destination::Taskbar)?,
+            RESTORED
+                if hwnd == self.hwnd
+                    && self.minimized
+                    && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } =>
+            {
+                self.show()?
+            }
             RESTORE_TRAY if hwnd == self.hwnd => unsafe {
                 let _ = Shell_NotifyIconW(NIM_ADD, &self.tray.0);
             },
@@ -501,7 +542,10 @@ impl App {
                 if hwnd == self.hwnd
                     && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } =>
             {
-                self.draw()?
+                self.settings.wheel.animate = crate::motion::enabled();
+                if self.slide.is_none() {
+                    self.draw()?;
+                }
             }
             TRAY_CLICK => {
                 let command = match msg.lParam.0 as u32 {
@@ -528,12 +572,12 @@ impl App {
                     }
                 }
                 PREVIEW => self.preview()?,
+                SLIDE => self.slide_tick(Instant::now())?,
                 _ => {}
             },
-            CLOSE_WINDOW if hwnd == self.hwnd => self.hide(),
-            LOST_FOCUS | CLOSE_WINDOW | WM_RBUTTONUP if hwnd == self.popup && !self.busy() => {
-                self.close_menu()
-            }
+            CLOSE_WINDOW if hwnd == self.hwnd => self.hide(Destination::Tray)?,
+            LOST_FOCUS if hwnd == self.popup && !self.busy() => self.close_menu(),
+            CLOSE_WINDOW | WM_RBUTTONUP if hwnd == self.popup && !self.busy() => self.cancel_menu(),
             WM_LBUTTONUP if hwnd == self.popup => {
                 if let Some(menu) = &mut self.overlay {
                     if !menu.select(cursor())? {
@@ -599,6 +643,9 @@ pub fn run() -> Result<()> {
             settings: Settings::new(prefs),
             scale: 1.,
             placed: false,
+            minimized: false,
+            slide: None,
+            demo_start: None,
             dragging: false,
             key_id: 0,
             probe: None,

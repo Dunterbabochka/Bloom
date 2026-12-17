@@ -24,6 +24,7 @@ pub struct Settings {
     pub startup: bool,
     pub recording: bool,
     pub demo: usize,
+    pub demo_progress: f32,
     pub wheel: Wheel,
 }
 impl Settings {
@@ -33,6 +34,7 @@ impl Settings {
             startup: crate::prefs::startup(),
             recording: false,
             demo: 0,
+            demo_progress: 1.,
             wheel: Wheel::new(Format::Jpg),
         }
     }
@@ -249,17 +251,41 @@ impl Settings {
             false,
         )?;
         c.transform(696., 386., s);
+        let t = self.demo_progress;
         match self.demo {
-            0 => wheel(&c, &self.wheel, dark, None)?,
-            1 => status(&c, 68, "JPG → PNG", dark)?,
-            _ => status(&c, 100, "Фото.png", dark)?,
+            0 => wheel(&c, &self.wheel, dark, None, t)?,
+            1 => status(&c, 68, "JPG → PNG", dark, t)?,
+            _ => status(&c, 100, "Фото.png", dark, t)?,
         }
         c.finish()?;
         Ok(c)
     }
 }
 
-pub fn wheel(c: &Canvas, wheel: &Wheel, dark: bool, thumb: Option<&Thumbnail>) -> Result<()> {
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let channel = |shift: u32| {
+        let v = ((a >> shift) & 255) as f32;
+        let end = ((b >> shift) & 255) as f32;
+        ((v + (end - v) * t).round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+pub fn wheel(
+    c: &Canvas,
+    wheel: &Wheel,
+    dark: bool,
+    thumb: Option<&Thumbnail>,
+    reveal: f32,
+) -> Result<()> {
+    // The logical hit areas stay at full size throughout the opening.
+    c.opacity(reveal, || {
+        c.zoom(0.58 + 0.42 * reveal, || petals(c, wheel, dark))?;
+        c.zoom(0.86 + 0.14 * reveal, || center(c, wheel, thumb))
+    })
+}
+
+fn petals(c: &Canvas, wheel: &Wheel, dark: bool) -> Result<()> {
     let (face, edge, text, icon) = if dark {
         ([0xffffff, 0xdfe7ff], 0xb8d5ff, 0x131936, 0x2142ff)
     } else {
@@ -268,17 +294,22 @@ pub fn wheel(c: &Canvas, wheel: &Wheel, dark: bool, thumb: Option<&Thumbnail>) -
     for (i, f) in wheel.targets.iter().enumerate() {
         let (dx, dy) = direction(i, wheel.targets.len());
         let on = wheel.active == Some(*f);
-        let expansion = if on { wheel.expansion } else { 0. };
+        let expansion = wheel.expansion(i);
+        let tint = if on {
+            0.35 + 0.65 * expansion
+        } else {
+            0.65 * expansion
+        };
         let d = 63. + 6. * expansion;
         let (x, y) = (dx * d, dy * d - 8.);
         c.petal(
             dx,
             dy,
             expansion,
-            if on { BLUE } else { face },
-            if on { WHITE } else { edge },
+            [mix(face[0], BLUE[0], tint), mix(face[1], BLUE[1], tint)],
+            mix(edge, WHITE, tint),
         )?;
-        let fg = if on { WHITE } else { icon };
+        let fg = mix(icon, WHITE, tint);
         if *f == Format::Mp3 {
             for (i, h) in [3., 7., 10., 6., 3.].iter().enumerate() {
                 let xx = x - 8. + 4. * i as f32;
@@ -320,11 +351,39 @@ pub fn wheel(c: &Canvas, wheel: &Wheel, dark: bool, thumb: Option<&Thumbnail>) -
             [x - 24., y + 10., 48., 18.],
             f.name(),
             13.,
-            if on { WHITE } else { text },
+            mix(text, WHITE, tint),
             true,
             true,
         )?;
     }
+    if let Some((options, progress)) = wheel.strip() {
+        c.opacity(progress, || {
+            for (i, s) in options.iter().enumerate() {
+                let h = 24. + 8. * progress;
+                let b = [
+                    -139. + 94. * i as f32,
+                    crate::wheel::STRIP_BOTTOM - h,
+                    90.,
+                    h,
+                ];
+                let on = i == wheel.preset;
+                c.panel(b, 16., if on { BLUE } else { face }, edge)?;
+                c.text(
+                    b,
+                    s,
+                    if s.len() > 24 { 9.5 } else { 11. },
+                    if on { WHITE } else { text },
+                    true,
+                    true,
+                )?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn center(c: &Canvas, wheel: &Wheel, thumb: Option<&Thumbnail>) -> Result<()> {
     c.panel([-24., -24., 48., 48.], 24., [0x407eff, 0x7531ab], WHITE)?;
     if let Some(img) = thumb {
         c.thumbnail(img)?;
@@ -351,29 +410,16 @@ pub fn wheel(c: &Canvas, wheel: &Wheel, dark: bool, thumb: Option<&Thumbnail>) -
         true,
         true,
     )?;
-    if let Some(options) = wheel
-        .active
-        .filter(|_| wheel.options)
-        .and_then(Format::options)
-    {
-        for (i, s) in options.iter().enumerate() {
-            let b = [-139. + 94. * i as f32, -142., 90., 32.];
-            let on = i == wheel.preset;
-            c.panel(b, 16., if on { BLUE } else { face }, edge)?;
-            c.text(
-                b,
-                s,
-                if s.len() > 24 { 9.5 } else { 11. },
-                if on { WHITE } else { text },
-                true,
-                true,
-            )?;
-        }
-    }
     Ok(())
 }
 
-pub fn status(c: &Canvas, n: u8, text: &str, dark: bool) -> Result<()> {
+pub fn status(c: &Canvas, n: u8, text: &str, dark: bool, progress: f32) -> Result<()> {
+    c.zoom(0.88 + 0.12 * progress, || {
+        draw_status(c, n, text, dark, progress)
+    })
+}
+
+fn draw_status(c: &Canvas, n: u8, text: &str, dark: bool, progress: f32) -> Result<()> {
     let (face, ink, green) = if dark {
         ([0xf2f6ff; 2], 0x12204a, 0x007552)
     } else {
@@ -381,9 +427,15 @@ pub fn status(c: &Canvas, n: u8, text: &str, dark: bool) -> Result<()> {
     };
     c.panel([-24., -24., 48., 48.], 24., face, 0x9babd6)?;
     if n == 100 {
-        c.line(&[(-11., 0.), (-3., 8.), (11., -8.)], 4., green)?;
+        let a = (progress * 3.).min(1.);
+        let b = ((progress * 3. - 1.) / 2.).max(0.);
+        c.line(&[(-11., 0.), (-11. + 8. * a, 8. * a)], 4., green)?;
+        if b > 0. {
+            c.line(&[(-3., 8.), (-3. + 14. * b, 8. - 16. * b)], 4., green)?;
+        }
     } else {
-        let points = (0..=n)
+        let steps = (n as f32 * progress).round() as u8;
+        let points = (0..=steps)
             .map(|p| {
                 let (y, x) = (std::f32::consts::TAU * p as f32 / 100.).sin_cos();
                 (22. * y, -22. * x)
@@ -415,6 +467,62 @@ pub fn status(c: &Canvas, n: u8, text: &str, dark: bool) -> Result<()> {
         true,
         true,
     )
+}
+
+#[test]
+fn motion_frames() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let _apt = crate::Apartment::sta()?;
+    let mut menu = Wheel::new(Format::Jpg);
+    menu.animate = true;
+    let now = Instant::now();
+    for scale in [0.75, 1., 1.5, 2.] {
+        let mut last_coverage = 0;
+        for reveal in [0.08, 0.5, 1.] {
+            let frame = Canvas::new(300., 300., scale)?;
+            frame.transform(150., 150., 1.);
+            frame.input_area(true, false)?;
+            wheel(&frame, &menu, true, None, reveal)?;
+            frame.finish()?;
+            let pixels = frame.pixels()?;
+            let alpha = |x: usize, y: usize| pixels[(y * frame.width as usize + x) * 4 + 3];
+            assert_eq!(alpha(0, 0), 0);
+            assert_eq!(alpha((150. * scale) as usize, (83. * scale) as usize), 1);
+            let coverage = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[3] > 5)
+                .count();
+            assert!(coverage > last_coverage);
+            last_coverage = coverage;
+        }
+    }
+
+    // Render the live paths to a small contact sheet for visual regressions.
+    let c = Canvas::new(900., 600., 1.)?;
+    c.panel([0., 0., 900., 600.], 0., [0x173e89, 0x231843], 0)?;
+    for (i, t) in [0.25, 0.65, 1.].into_iter().enumerate() {
+        c.transform(150. + i as f32 * 300., 150., 1.);
+        wheel(&c, &menu, true, None, t)?;
+    }
+    for (i, elapsed) in [0, 350, 410, 470].into_iter().enumerate() {
+        menu.hover(32., -55., now + Duration::from_millis(elapsed));
+        if i >= 2 {
+            c.transform(150. + (i - 2) as f32 * 300., 450., 1.);
+            wheel(&c, &menu, true, None, 1.)?;
+        }
+    }
+    c.transform(750., 450., 1.);
+    status(&c, 100, "Фото.png", true, 0.7)?;
+    c.finish()?;
+    if let Some(dir) = std::env::var_os("BLOOM_RENDER_DIR") {
+        let file = std::fs::File::create(std::path::PathBuf::from(dir).join("Motion.png"))?;
+        let mut enc = png::Encoder::new(file, c.width, c.height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.write_header()?.write_image_data(&c.pixels()?)?;
+    }
+    Ok(())
 }
 
 #[test]

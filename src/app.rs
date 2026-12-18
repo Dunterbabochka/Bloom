@@ -1,5 +1,5 @@
 use crate::{
-    canvas::{inside, Box2},
+    canvas::inside,
     overlay::{self, Overlay},
     prefs::{self, Prefs, Theme},
     shell,
@@ -22,6 +22,7 @@ use windows::{
     },
 };
 
+mod backdrop;
 mod pacing;
 #[cfg(test)]
 mod tests;
@@ -44,6 +45,7 @@ const MINIMIZE: u32 = WM_APP + 17;
 const RESTORED: u32 = WM_APP + 18;
 const FRAME: u32 = WM_APP + 19;
 const PROBE_READY: u32 = WM_APP + 20;
+const WM_MOUSELEAVE: u32 = 0x02a3;
 
 pub fn warn(text: &str) {
     unsafe {
@@ -209,7 +211,8 @@ struct App {
     placed: bool,
     minimized: bool,
     slide: Option<Slide>,
-    settings_canvas: Option<crate::canvas::Canvas>,
+    settings_canvas: Option<SettingsFrame>,
+    backdrop: backdrop::Backdrop,
     demo_start: Option<Instant>,
     dragging: bool,
     key_id: i32,
@@ -255,25 +258,29 @@ impl App {
             }
         }
     }
-    fn layout(&mut self) -> Result<(crate::canvas::Canvas, POINT)> {
+    fn layout(&mut self) -> Result<(SettingsFrame, POINT)> {
         let mut pos = self.position();
         let point = if self.placed {
             POINT {
-                x: pos.x + (478. * self.scale) as i32,
-                y: pos.y + (353. * self.scale) as i32,
+                x: pos.x + (WIDTH * 0.5 * self.scale) as i32,
+                y: pos.y + (HEIGHT * 0.5 * self.scale) as i32,
             }
         } else {
             cursor()
         };
         let (area, dpi) = screen(point);
         let (w, h) = (area.right - area.left, area.bottom - area.top);
-        let scale = dpi.min(w as f32 / 956.).min(h as f32 / 706.).max(0.5);
+        let scale = dpi.min(w as f32 / WIDTH).min(h as f32 / HEIGHT).max(0.5);
         let reuse = self.settings_canvas.take().filter(|_| self.scale == scale);
         self.scale = scale;
-        let canvas = self.settings.render(scale, reuse)?;
+        let layout_changed = reuse.is_none();
+        if layout_changed {
+            self.settings.translucent = self.backdrop.prepare(self.hwnd, scale);
+        }
+        let frame = self.settings.render(scale, reuse)?;
         let (dx, dy) = (
-            (w - canvas.width as i32).max(0),
-            (h - canvas.height as i32).max(0),
+            (w - frame.canvas.width as i32).max(0),
+            (h - frame.canvas.height as i32).max(0),
         );
         if !self.placed {
             pos = POINT {
@@ -284,12 +291,16 @@ impl App {
         }
         pos.x = pos.x.clamp(area.left, area.left + dx);
         pos.y = pos.y.clamp(area.top, area.top + dy);
-        Ok((canvas, pos))
+        if self.settings.translucent && layout_changed {
+            frame.canvas.present_mask(self.hwnd, pos)?;
+        }
+        Ok((frame, pos))
     }
     fn draw(&mut self) -> Result<()> {
-        let (canvas, pos) = self.layout()?;
-        canvas.present(self.hwnd, pos)?;
-        self.settings_canvas = Some(canvas);
+        let (frame, pos) = self.layout()?;
+        self.backdrop
+            .present(self.hwnd, &frame.canvas, pos, 1., 1.)?;
+        self.settings_canvas = Some(frame);
         Ok(())
     }
     fn cancel_menu(&mut self) {
@@ -383,7 +394,7 @@ impl App {
         )
     }
     fn slider(&mut self, x: f32) -> Result<()> {
-        let value = 75 + 5 * ((x - 46.) / 25.).round().clamp(0., 15.) as i32;
+        let value = scale_at(x);
         if self.settings.prefs.scale != value {
             self.settings.prefs.scale = value;
             self.draw()?;
@@ -414,7 +425,7 @@ impl App {
         }
         let (x, y) = self.local();
         let s = self.settings.prefs.scale as f32 / 100.;
-        let (x, y) = ((x - 696.) / s, (y - 386.) / s);
+        let (x, y) = ((x - CENTER.0) / s, (y - CENTER.1) / s);
         let wheel = &mut self.settings.wheel;
         let changed = wheel.hover(x, y, Instant::now());
         let needs_timeout = wheel.active.is_some_and(|f| f.options().is_some())
@@ -433,7 +444,6 @@ impl App {
     fn click(&mut self) -> Result<()> {
         let (x, y) = self.local();
         let hit = |b| inside(b, x, y);
-        let index = |b: Box2, n: usize| (((x - b[0]) / b[2] * n as f32) as usize).min(n - 1);
         let mut p = self.settings.prefs;
         self.settings.recording = false;
         if hit(CLOSE) {
@@ -446,7 +456,7 @@ impl App {
         if hit(PICK) {
             return self.pick();
         }
-        if y < 84. {
+        if hit(HEADER) {
             unsafe {
                 SendMessageW(
                     self.hwnd,
@@ -458,11 +468,11 @@ impl App {
             return Ok(());
         }
         if hit(THEME) {
-            p.theme = [Theme::System, Theme::Light, Theme::Dark][index(THEME, 3)];
+            p.theme = [Theme::System, Theme::Light, Theme::Dark][segment_at(THEME, x, 3)];
         } else if hit(SAVE) {
-            p.replace_original = index(SAVE, 2) == 1;
+            p.replace_original = segment_at(SAVE, x, 2) == 1;
         } else if hit(DEMO) {
-            self.settings.demo = index(DEMO, 3);
+            self.settings.demo = segment_at(DEMO, x, 3);
             self.settings.wheel = crate::wheel::Wheel::new(crate::convert::Format::Jpg);
             if self.settings.wheel.animate {
                 self.demo_start = Some(Instant::now());
@@ -482,7 +492,7 @@ impl App {
                 let _ = SetCapture(self.hwnd);
             }
             return self.slider(x);
-        } else if hit([24., 503., 419., 64.]) {
+        } else if hit(STARTUP) {
             prefs::set_startup(!self.settings.startup)?;
             self.settings.startup = prefs::startup();
         }
@@ -591,6 +601,7 @@ impl App {
             {
                 self.settings.wheel.animate = crate::motion::enabled();
                 if self.slide.is_none() {
+                    self.settings_canvas = None;
                     self.draw()?;
                 }
             }
@@ -640,7 +651,15 @@ impl App {
                 }
                 self.settings.prefs.save()?;
             }
+            WM_MOUSELEAVE if hwnd == self.hwnd => self.backdrop.pointer(hwnd, None),
             WM_MOUSEMOVE if hwnd == self.hwnd => {
+                self.backdrop.pointer(
+                    hwnd,
+                    Some(POINT {
+                        x: msg.lParam.0 as i16 as i32,
+                        y: (msg.lParam.0 >> 16) as i16 as i32,
+                    }),
+                );
                 if self.dragging {
                     self.slider(self.local().0)?;
                 } else if self.settings.demo == 0
@@ -691,6 +710,7 @@ pub fn run() -> Result<()> {
             minimized: false,
             slide: None,
             settings_canvas: None,
+            backdrop: Default::default(),
             demo_start: None,
             dragging: false,
             key_id: 0,

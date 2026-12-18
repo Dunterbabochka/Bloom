@@ -2,7 +2,7 @@
 
 В `main` разрабатывается **Bloom 0.3.0-alpha.1 на Rust**. Версия использует Win32, Direct2D, DirectWrite, WIC и мультимедийные компоненты Windows. Для запуска достаточно `Bloom.exe`.
 
-[Стабильная версия 0.2.2 на C#](https://github.com/Dunterbabochka/Bloom/tree/csharp) и [опубликованные сборки](https://github.com/Dunterbabochka/Bloom/releases) доступны отдельно. Скриншоты в репозитории показывают дизайн 0.2.2. В Rust отличаются некоторые значки, фон предпросмотра, анимации и поведение окна на маленьких экранах.
+[Стабильная версия 0.2.2 на C#](https://github.com/Dunterbabochka/Bloom/tree/csharp) и [опубликованные сборки](https://github.com/Dunterbabochka/Bloom/releases) доступны отдельно. Снимки настроек ниже показывают сборку из текущих исходников. Оформление в опубликованных версиях может отличаться.
 
 **Bloom** меняет формат изображения или аудиозаписи прямо в Проводнике и на рабочем столе. Наведите курсор на `Фото.jpg`, зажмите <kbd>Alt</kbd> + <kbd>Q</kbd>, переведите курсор на **PNG** и отпустите клавиши. Рядом появится `Фото.png`.
 
@@ -34,6 +34,8 @@
 Bloom принимает однокадровые изображения до 80 мегапикселей. Новый ICO имеет размер 256 × 256, а прозрачные области в JPG и BMP получают белый фон. Для MP3 нужны мультимедийные компоненты Windows, в том числе в редакциях N.
 
 ## Настройки
+
+В окне Liquid Glass карточки объединены общей подложкой. Если в Windows отключены эффекты прозрачности или недоступно размытие, Bloom сохраняет градиенты и блики на непрозрачном фоне.
 
 <p align="center">
   <a href="docs/design/settings-light.png">Светлая тема</a> &nbsp; · &nbsp;
@@ -90,7 +92,7 @@ cargo test --locked --release -- --include-ignored --test-threads=1 --nocapture
 
 - [Точка входа](src/main.rs), [интеграция с Windows](src/app.rs) и [Проводник](src/shell.rs)
 - [Конвертация](src/convert.rs), [изображения](src/imaging.rs) и [звук](src/audio.rs)
-- [Дизайн версии 0.2.2](docs/design/interface.md) и [ранний макет](docs/preview/index.html)
+- [Интерфейс и настройки масштаба](docs/design/interface.md) и [ранний макет](docs/preview/index.html)
 
 ## Лицензия
 

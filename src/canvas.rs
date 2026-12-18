@@ -29,6 +29,13 @@ fn rect([x, y, w, h]: Box2) -> D2D_RECT_F {
         bottom: y + h,
     }
 }
+fn rounded(b: Box2, radius: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect: rect(b),
+        radiusX: radius,
+        radiusY: radius,
+    }
+}
 fn pt(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
 }
@@ -205,6 +212,12 @@ impl Canvas {
         down: f32,
         alpha: f32,
     ) -> Result<()> {
+        self.begin();
+        self.blit(bitmap, scale, down, alpha);
+        self.finish()
+    }
+
+    pub fn blit(&self, bitmap: &ID2D1Bitmap, scale: f32, down: f32, alpha: f32) {
         unsafe {
             let size = self.rt.GetSize();
             let (w, h) = (size.width, size.height);
@@ -214,7 +227,6 @@ impl Canvas {
                 w * scale,
                 h * scale,
             ]);
-            self.begin();
             self.rt.DrawBitmap(
                 bitmap,
                 Some(&b),
@@ -222,45 +234,104 @@ impl Canvas {
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );
-            self.finish()
         }
     }
 
     fn brush(&self, c: u32) -> Result<ID2D1SolidColorBrush> {
         Ok(unsafe { self.rt.CreateSolidColorBrush(&rgb(c), None)? })
     }
-    fn gradient(&self, [x, y, w, h]: Box2, colors: [u32; 2]) -> Result<ID2D1LinearGradientBrush> {
+    fn stops<const N: usize>(
+        &self,
+        stops: [(f32, u32, f32); N],
+    ) -> Result<ID2D1GradientStopCollection> {
+        let stops = stops.map(|(position, color, a)| D2D1_GRADIENT_STOP {
+            position,
+            color: D2D1_COLOR_F { a, ..rgb(color) },
+        });
         unsafe {
-            let stops = self.rt.CreateGradientStopCollection(
-                &[
-                    D2D1_GRADIENT_STOP {
-                        position: 0.,
-                        color: rgb(colors[0]),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.,
-                        color: rgb(colors[1]),
-                    },
-                ],
+            Ok(self.rt.CreateGradientStopCollection(
+                &stops,
                 D2D1_GAMMA_2_2,
                 D2D1_EXTEND_MODE_CLAMP,
-            )?;
+            )?)
+        }
+    }
+    fn linear(
+        &self,
+        [x, y, w, h]: Box2,
+        stops: &ID2D1GradientStopCollection,
+    ) -> Result<ID2D1LinearGradientBrush> {
+        unsafe {
             Ok(self.rt.CreateLinearGradientBrush(
                 &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                     startPoint: pt(x, y),
                     endPoint: pt(x + w, y + h),
                 },
                 None,
-                &stops,
+                stops,
             )?)
         }
     }
+    fn gradient(&self, b: Box2, [a, z]: [u32; 2]) -> Result<ID2D1LinearGradientBrush> {
+        self.linear(b, &self.stops([(0., a, 1.), (1., z, 1.)])?)
+    }
+    // Axis is an origin and a direction in DIPs, independent of the clip shape.
+    // A positive stroke paints just the rim, preserving the surface underneath.
+    pub fn shade<const N: usize>(
+        &self,
+        b: Box2,
+        radius: f32,
+        axis: Box2,
+        stops: [(f32, u32, f32); N],
+        stroke: f32,
+    ) -> Result<()> {
+        let brush = self.linear(axis, &self.stops(stops)?)?;
+        let shape = rounded(b, radius);
+        unsafe {
+            if stroke > 0. {
+                self.rt.DrawRoundedRectangle(&shape, &brush, stroke, None);
+            } else {
+                self.rt.FillRoundedRectangle(&shape, &brush);
+            }
+        }
+        Ok(())
+    }
+    pub fn glow(
+        &self,
+        b: Box2,
+        radius: f32,
+        [x, y, rx, ry]: Box2,
+        color: u32,
+        alpha: f32,
+    ) -> Result<()> {
+        let stops = self.stops([
+            (0., color, alpha),
+            (0.55, color, alpha * 0.36),
+            (1., color, 0.),
+        ])?;
+        unsafe {
+            let brush = self.rt.CreateRadialGradientBrush(
+                &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                    center: pt(x, y),
+                    radiusX: rx,
+                    radiusY: ry,
+                    ..Default::default()
+                },
+                None,
+                &stops,
+            )?;
+            // Don't evaluate a small corner reflection over the entire window.
+            self.rt.PushAxisAlignedClip(
+                &rect([x - rx, y - ry, 2. * rx, 2. * ry]),
+                D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+            self.rt.FillRoundedRectangle(&rounded(b, radius), &brush);
+            self.rt.PopAxisAlignedClip();
+        }
+        Ok(())
+    }
     pub fn panel(&self, b: Box2, r: f32, colors: [u32; 2], line: u32) -> Result<()> {
-        let shape = D2D1_ROUNDED_RECT {
-            rect: rect(b),
-            radiusX: r,
-            radiusY: r,
-        };
+        let shape = rounded(b, r);
         unsafe {
             self.rt
                 .FillRoundedRectangle(&shape, &self.gradient(b, colors)?);
@@ -402,7 +473,13 @@ impl Canvas {
     }
 
     pub fn present(&self, hwnd: HWND, pos: POINT) -> Result<()> {
-        self.output.present(&self.surface, hwnd, pos)
+        self.output.present(&self.surface, hwnd, pos, false)
+    }
+
+    // The host window owns hit-testing, while the actual settings pixels
+    // are presented above its clipped backdrop as a separate child layer.
+    pub fn present_mask(&self, hwnd: HWND, pos: POINT) -> Result<()> {
+        self.output.present(&self.surface, hwnd, pos, true)
     }
 
     #[cfg(test)]
@@ -467,7 +544,7 @@ impl WindowBuffer {
             })
         }
     }
-    fn present(&self, surface: &IWICBitmap, hwnd: HWND, pos: POINT) -> Result<()> {
+    fn present(&self, surface: &IWICBitmap, hwnd: HWND, pos: POINT, mask: bool) -> Result<()> {
         unsafe {
             let stride = self.size.cx as u32 * 4;
             // Both buffers are premultiplied BGRA, with no row padding.
@@ -475,6 +552,11 @@ impl WindowBuffer {
             let pixels =
                 std::slice::from_raw_parts_mut(self.bits, stride as usize * self.size.cy as usize);
             surface.CopyPixels(null(), stride, pixels)?;
+            if mask {
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    *pixel = [0, 0, 0, u8::from(pixel[3] != 0)];
+                }
+            }
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
@@ -493,7 +575,9 @@ impl WindowBuffer {
                 ULW_ALPHA,
             )?;
             #[cfg(test)]
-            FRAME_TIMES.with(|times| times.borrow_mut().push(std::time::Instant::now()));
+            if !mask {
+                FRAME_TIMES.with(|times| times.borrow_mut().push(std::time::Instant::now()));
+            }
         }
         Ok(())
     }

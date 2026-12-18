@@ -1,6 +1,154 @@
 use super::*;
 use std::fs;
 
+// Test the *composited* result: the old rectangular system blur wasn't
+// visible in the Direct2D bitmap or in the per-pixel hit-test.
+fn check_backdrop(app: &mut App) -> Result<()> {
+    use crate::canvas::Canvas;
+    use windows::Win32::Graphics::Dwm::DwmFlush;
+    let pos = app.position();
+    let scale = app.scale;
+    let w = (WIDTH * scale).ceil() as i32;
+    let h = (HEIGHT * scale).ceil() as i32;
+    let paper = Canvas::new(w as f32 + 64., h as f32 + 64., 1.)?;
+    paper.begin();
+    paper.panel(
+        [0., 0., w as f32 + 64., h as f32 + 64.],
+        0.,
+        [0xf0f0f0; 2],
+        0,
+    )?;
+    for x in (0..w + 64).step_by(16) {
+        paper.panel([x as f32, 0., 8., h as f32 + 64.], 0., [0x181830; 2], 0)?;
+    }
+    paper.finish()?;
+    let flush = || unsafe {
+        let start = Instant::now();
+        let mut msg = MSG::default();
+        while start.elapsed() < Duration::from_millis(185) {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let _ = DwmFlush();
+    };
+    unsafe {
+        let under = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+            CLASS,
+            None,
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(GetModuleHandleW(None)?.into()),
+            None,
+        )?;
+        paper.present(
+            under,
+            POINT {
+                x: pos.x - 32,
+                y: pos.y - 32,
+            },
+        )?;
+        SetWindowPos(
+            app.hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        )?;
+        SetWindowPos(
+            under,
+            Some(app.hwnd),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+        )?;
+        flush();
+        let sample = |x: i32, y: i32| {
+            let dc = GetDC(None);
+            let value = GetPixel(dc, pos.x + x, pos.y + y).0 & 255;
+            ReleaseDC(None, dc);
+            value
+        };
+        let corners = [(1, 1), (w - 2, 1), (1, h - 2), (w - 2, h - 2)];
+        for (x, y) in corners {
+            ensure!(
+                WindowFromPoint(POINT {
+                    x: pos.x + x,
+                    y: pos.y + y
+                }) == under,
+                "Fixture is obscured at {x},{y}"
+            );
+            let expected: u32 = if x % 16 < 8 { 0x18 } else { 0xf0 };
+            ensure!(
+                sample(x, y).abs_diff(expected) < 6,
+                "Backdrop spilled at {x},{y}"
+            );
+        }
+        let x = (449. * scale) as i32;
+        let y = (290. * scale) as i32;
+        let before = sample(x, y);
+        let rim = (442. * scale) as i32;
+        let edge = sample(rim, y);
+        app.backdrop.pointer(app.hwnd, Some(POINT { x, y }));
+        flush();
+        let lit = sample(rim, y);
+        eprintln!(
+            "Live glass: {}, red at rim {} -> {}",
+            app.settings.translucent, edge, lit
+        );
+        app.backdrop.pointer(app.hwnd, None);
+        paper.begin();
+        paper.panel(
+            [0., 0., w as f32 + 64., h as f32 + 64.],
+            0.,
+            [0xffffff; 2],
+            0,
+        )?;
+        paper.finish()?;
+        paper.present(
+            under,
+            POINT {
+                x: pos.x - 32,
+                y: pos.y - 32,
+            },
+        )?;
+        flush();
+        let after = sample(x, y);
+        eprintln!("Backdrop change {before} -> {after}");
+        DestroyWindow(under)?;
+        SetWindowPos(
+            app.hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        )?;
+        if app.settings.translucent {
+            ensure!(
+                after > before + 12,
+                "Background too opaque or blur did not update"
+            );
+            if crate::motion::enabled() {
+                ensure!(lit > edge + 2, "No highlight at the edge");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "Uses a real Win32 desktop and briefly shows the conversion wheel"]
 fn native_window_and_conversion() -> Result<()> {
@@ -26,6 +174,7 @@ fn native_window_and_conversion() -> Result<()> {
         minimized: false,
         slide: None,
         settings_canvas: None,
+        backdrop: Default::default(),
         demo_start: None,
         dragging: false,
         key_id: 0,
@@ -40,6 +189,26 @@ fn native_window_and_conversion() -> Result<()> {
     app.slide_tick(Instant::now() + Duration::from_millis(85))?;
     app.slide_tick(end())?;
     ensure!(app.slide.is_none() && unsafe { IsWindowVisible(hwnd).as_bool() });
+    let pos = app.position();
+    let hit = |x: f32, y: f32| unsafe {
+        WindowFromPoint(POINT {
+            x: pos.x + (x * app.scale).round() as i32,
+            y: pos.y + (y * app.scale).round() as i32,
+        })
+    };
+    ensure!(
+        hit(449., 200.) == hwnd,
+        "Click passed between settings columns"
+    );
+    ensure!(hit(225., 190.) == hwnd, "Click passed between cards");
+    ensure!(
+        hit(0., 0.) != hwnd,
+        "Settings intercepted an outside corner"
+    );
+    let had_glass = app.settings.translucent;
+    if std::env::var_os("BLOOM_CHECK_GLASS").is_some() {
+        check_backdrop(&mut app)?;
+    }
     app.hide(Destination::Tray)?;
     app.slide_tick(Instant::now() + Duration::from_millis(60))?;
     app.show()?;
@@ -51,14 +220,18 @@ fn native_window_and_conversion() -> Result<()> {
     app.show()?;
     app.slide_tick(end())?;
     ensure!(!unsafe { IsIconic(hwnd).as_bool() });
+    ensure!(
+        had_glass == app.settings.translucent,
+        "Glass lost after restore"
+    );
     app.hide(Destination::Tray)?;
     app.slide_tick(end())?;
     ensure!(!unsafe { IsWindowVisible(hwnd).as_bool() });
     ensure!(app.settings_canvas.is_none());
     let origin = app.position();
     let point = POINT {
-        x: origin.x + (478. * app.scale) as i32,
-        y: origin.y + (353. * app.scale) as i32,
+        x: origin.x + (WIDTH * 0.5 * app.scale) as i32,
+        y: origin.y + (HEIGHT * 0.5 * app.scale) as i32,
     };
     app.open(input.clone(), point, false)?;
     let (_, scale) = screen(point);

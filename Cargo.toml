@@ -17,6 +17,7 @@ sha2 = "0.10"
 png = "0.18"
 windows-numerics = "0.3"
 windows = { version = "0.62", features = [
+    "System", "UI_Composition_Desktop", "Win32_System_WinRT_Composition", "Win32_Graphics_Dwm",
     "Foundation", "Storage_Streams", "Storage_FileProperties",
     "Media_Transcoding", "Media_MediaProperties",
     "Win32_Foundation", "Win32_Graphics_Imaging", "Win32_Graphics_Gdi",

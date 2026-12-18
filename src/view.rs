@@ -9,262 +9,10 @@ use anyhow::Result;
 
 const WHITE: u32 = 0xffffff;
 const BLUE: [u32; 2] = [0x4985ff, 0x283ae6];
-pub const PICK: Box2 = [675., 32., 141., 36.];
-pub const MIN: Box2 = [832., 32., 38., 36.];
-pub const CLOSE: Box2 = [879., 32., 38., 36.];
-pub const THEME: Box2 = [43., 148., 381., 39.];
-pub const SAVE: Box2 = [43., 394., 381., 39.];
-pub const DEMO: Box2 = [516., 590., 359., 39.];
-pub const RESET: Box2 = [347., 233., 77., 29.];
-pub const KEY: Box2 = [292., 595., 132., 39.];
-pub const SLIDER: Box2 = [38., 267., 391., 34.];
 
-pub struct Settings {
-    pub prefs: Prefs,
-    pub startup: bool,
-    pub recording: bool,
-    pub demo: usize,
-    pub demo_progress: f32,
-    pub wheel: Wheel,
-}
-impl Settings {
-    pub fn new(prefs: Prefs) -> Self {
-        Self {
-            prefs,
-            startup: crate::prefs::startup(),
-            recording: false,
-            demo: 0,
-            demo_progress: 1.,
-            wheel: Wheel::new(Format::Jpg),
-        }
-    }
-    pub fn render(&self, scale: f32, reuse: Option<Canvas>) -> Result<Canvas> {
-        let c = match reuse {
-            Some(canvas) => canvas,
-            None => Canvas::new(956., 706., scale)?,
-        };
-        c.begin();
-        let p = self.prefs;
-        let dark = p.dark();
-        let (bg, line, ink, hint, base, selected, accent) = if dark {
-            (
-                [0x212f50, 0x111932],
-                0x758ac3,
-                0xf6f7ff,
-                0xc0cbe7,
-                0x1e2949,
-                0x314889,
-                0xa4cdff,
-            )
-        } else {
-            (
-                [0xffffff, 0xeaf0ff],
-                0xb8ccff,
-                0x111b46,
-                0x3c517d,
-                0xe8efff,
-                0xffffff,
-                0x2248ff,
-            )
-        };
-        let edge = if dark { 0x4c5e85 } else { line };
-        for b in [
-            [24., 18., 908., 64.],
-            [24., 100., 419., 103.],
-            [24., 215., 419., 121.],
-            [24., 348., 419., 143.],
-            [24., 503., 419., 64.],
-            [24., 579., 419., 71.],
-            [460., 100., 472., 550.],
-            [24., 663., 344., 30.],
-            [662., 663., 270., 30.],
-        ] {
-            c.panel(b, 18., bg, line)?;
-        }
-        for x in [48., 58.] {
-            for y in [38., 48., 58.] {
-                c.panel([x, y, 4., 4.], 2., [line; 2], 0)?;
-            }
-        }
-        for i in 0..6 {
-            let (x, y) = direction(i, 6);
-            c.panel(
-                [92. + x * 11., 44. + y * 11., 12., 12.],
-                6.,
-                [0x27c6ff, 0x1338ff],
-                0,
-            )?;
-        }
-        c.panel([94., 46., 8., 8.], 4., [WHITE; 2], 0)?;
-        c.text([127., 17., 100., 64.], "Bloom", 26., ink, false, true)?;
-        c.line(&[(228., 37.), (228., 63.)], 1., line)?;
-        c.text([250., 18., 230., 64.], "Настройки", 19., hint, false, false)?;
-        let shortcut = p.shortcut();
-        for (b, label) in [
-            (PICK, "⊞   Выбрать файл"),
-            (MIN, "—"),
-            (CLOSE, "×"),
-            (RESET, &format!("{}%  ↺", p.scale)[..]),
-            (
-                KEY,
-                if self.recording {
-                    "Нажмите букву"
-                } else {
-                    &shortcut
-                },
-            ),
-        ] {
-            c.panel(b, 11., [base, if dark { 0x28365b } else { 0xdde8ff }], edge)?;
-            c.text(
-                b,
-                label,
-                if b == CLOSE { 22. } else { 14. },
-                if b == RESET { accent } else { ink },
-                true,
-                false,
-            )?;
-        }
-        for (x, y, symbol, title) in [
-            (43., 126., "▣", "Тема оформления"),
-            (43., 248., "⤢", "Масштаб меню"),
-            (43., 374., "⇄", "После конвертации"),
-            (43., 535., "⊞", "Запускать вместе с Windows"),
-            (43., 615., "⌨", "Вызов меню"),
-            (483., 126., "◉", "Предпросмотр"),
-        ] {
-            c.text([x - 4., y - 17., 29., 34.], symbol, 21., hint, true, false)?;
-            c.text([x + 33., y - 15., 284., 30.], title, 16., ink, false, false)?;
-        }
-        c.panel(
-            [460., 152., 472., 498.],
-            17.,
-            if dark {
-                [0x16387c, 0x372569]
-            } else {
-                [0xc4d8ff, 0xd7cbff]
-            },
-            0,
-        )?;
-        let choices = |b: Box2, labels: &[&str], value: usize| -> Result<()> {
-            c.panel(b, 12., [base; 2], edge)?;
-            let w = b[2] / labels.len() as f32;
-            for (i, s) in labels.iter().enumerate() {
-                let box_ = [b[0] + i as f32 * w + 3., b[1] + 3., w - 6., b[3] - 6.];
-                if value == i {
-                    c.panel(box_, 10., [selected; 2], if dark { line } else { 0 })?;
-                }
-                c.text(
-                    box_,
-                    s,
-                    13.5,
-                    if value == i { ink } else { hint },
-                    true,
-                    false,
-                )?;
-            }
-            Ok(())
-        };
-        choices(
-            THEME,
-            &["Как в Windows", "Светлая", "Тёмная"],
-            match p.theme {
-                Theme::System => 0,
-                Theme::Light => 1,
-                Theme::Dark => 2,
-            },
-        )?;
-        choices(
-            SAVE,
-            &["Новый файл", "Заменить оригинал"],
-            usize::from(p.replace_original),
-        )?;
-        choices(DEMO, &["Меню", "Процесс", "Готово"], self.demo)?;
-        let s = p.scale as f32 / 100.;
-        let knob = 46. + 375. * (p.scale - 75) as f32 / 75.;
-        c.panel(
-            [43., 281., 381., 6.],
-            3.,
-            [if dark { 0x405177 } else { 0xcbdafa }; 2],
-            0,
-        )?;
-        c.panel([43., 281., knob - 42., 6.], 3., [0x3964ff; 2], 0)?;
-        c.panel([knob - 9., 275., 18., 18.], 9., [0x3964ff; 2], 0)?;
-        c.panel([knob - 4., 280., 8., 8.], 4., [WHITE; 2], 0)?;
-        c.text([43., 297., 60., 26.], "75%", 13., hint, false, false)?;
-        c.text([390., 297., 40., 26.], "150%", 13., hint, true, false)?;
-        c.text(
-            [100., 297., 260., 26.],
-            &format!("Меню {:.0} px  ·  Круг {:.0} px", 210. * s, 48. * s),
-            13.,
-            hint,
-            true,
-            false,
-        )?;
-        let lines = if p.replace_original {
-            [
-                "После проверки результата Bloom отправит исходный",
-                "файл в корзину.",
-            ]
-        } else {
-            [
-                "Копия появится рядом с исходником. Если имя занято,",
-                "Bloom добавит номер.",
-            ]
-        };
-        for (i, line) in lines.iter().enumerate() {
-            c.text(
-                [43., 441. + 17. * i as f32, 380., 18.],
-                line,
-                13.,
-                hint,
-                false,
-                false,
-            )?;
-        }
-        let switch = if self.startup {
-            0x365afa
-        } else if dark {
-            0x465679
-        } else {
-            0xa4b9e2
-        };
-        c.panel([382., 523., 42., 24.], 12., [switch; 2], 0)?;
-        c.panel(
-            [if self.startup { 403. } else { 385. }, 526., 18., 18.],
-            9.,
-            [WHITE; 2],
-            0,
-        )?;
-        c.text(
-            [28., 663., 336., 30.],
-            &format!(
-                "ⓘ   Наведите курсор на файл и удерживайте {}.",
-                p.shortcut()
-            ),
-            12.5,
-            hint,
-            true,
-            false,
-        )?;
-        c.text(
-            [663., 663., 268., 30.],
-            "▣   При закрытии Bloom остаётся в трее",
-            12.5,
-            hint,
-            true,
-            false,
-        )?;
-        c.transform(696., 386., s);
-        let t = self.demo_progress;
-        match self.demo {
-            0 => wheel(&c, &self.wheel, dark, None, t)?,
-            1 => status(&c, 68, "JPG → PNG", dark, t)?,
-            _ => status(&c, 100, "Фото.png", dark, t)?,
-        }
-        c.finish()?;
-        Ok(c)
-    }
-}
+mod glass;
+mod settings;
+pub use settings::*;
 
 fn mix(a: u32, b: u32, t: f32) -> u32 {
     let channel = |shift: u32| {
@@ -539,24 +287,51 @@ fn renders() -> Result<()> {
             theme,
             ..Default::default()
         });
-        let c = settings.render(1., None)?;
+        settings.startup = false;
+        let frame = settings.render(1., None)?;
+        let c = &frame.canvas;
         let bytes = c.pixels()?;
-        let alpha = |x: usize, y: usize| bytes[(y * 956 + x) * 4 + 3];
-        assert_eq!(alpha(450, 200), 0);
+        let alpha = |x: usize, y: usize| bytes[(y * c.width as usize + x) * 4 + 3];
+        assert_eq!(alpha(0, 0), 0);
+        assert_eq!(alpha(450, 200), 255);
         assert_eq!(alpha(200, 40), 255);
-        assert_eq!(alpha(696, 386), 255);
-        if let Some(dir) = std::env::var_os("BLOOM_RENDER_DIR") {
-            let file = std::fs::File::create(
-                std::path::PathBuf::from(dir).join(format!("{theme:?}.png")),
-            )?;
-            let mut enc = png::Encoder::new(file, c.width, c.height);
-            enc.set_color(png::ColorType::Rgba);
-            enc.write_header()?.write_image_data(&bytes)?;
-        }
+        assert_eq!(alpha(CENTER.0 as usize, CENTER.1 as usize), 255);
+        let save = |c: &Canvas, suffix: &str| -> Result<()> {
+            if let Some(dir) = std::env::var_os("BLOOM_RENDER_DIR") {
+                let file = std::fs::File::create(
+                    std::path::PathBuf::from(dir).join(format!("{theme:?}{suffix}.png")),
+                )?;
+                let mut enc = png::Encoder::new(file, c.width, c.height);
+                enc.set_color(png::ColorType::Rgba);
+                enc.write_header()?.write_image_data(&c.pixels()?)?;
+            }
+            Ok(())
+        };
+        save(c, "")?;
+        // Changing transparency must invalidate the cached backdrop. Spaces
+        // between panels should receive mouse input in either mode.
+        settings.translucent = true;
+        let mut frame = settings.render(1., Some(frame))?;
+        let glass = frame.canvas.pixels()?;
+        assert!((115..190).contains(&glass[(200 * frame.canvas.width as usize + 450) * 4 + 3]));
+        assert_eq!(glass[3], 0);
         for demo in 1..=2 {
             settings.demo = demo;
-            settings.render(1.25, None)?;
+            frame = settings.render(1., Some(frame))?;
         }
+        settings.translucent = false;
+        settings.demo = 0;
+        let restored = settings.render(1., Some(frame))?;
+        assert!(restored.canvas.pixels()? == bytes);
+        if std::env::var_os("BLOOM_RENDER_DIR").is_some() {
+            save(&settings.render(1.5, None)?.canvas, "@1.5x")?;
+        }
+        settings.prefs.use_control = true;
+        settings.prefs.hotkey = 'W';
+        settings.prefs.scale = 150;
+        settings.prefs.replace_original = true;
+        settings.startup = true;
+        save(&settings.render(1.25, None)?.canvas, "-large")?;
     }
     Ok(())
 }

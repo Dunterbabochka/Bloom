@@ -1,5 +1,5 @@
 use super::*;
-use crate::{canvas::Canvas, motion};
+use crate::motion;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -35,7 +35,7 @@ impl Destination {
 }
 
 pub(super) struct Slide {
-    canvas: Canvas,
+    frame: SettingsFrame,
     image: ID2D1Bitmap,
     from: Pose,
     current: Pose,
@@ -44,10 +44,10 @@ pub(super) struct Slide {
 }
 
 impl Slide {
-    fn new(canvas: Canvas, source: Destination, destination: Destination) -> Result<Self> {
-        let image = canvas.snapshot()?;
+    fn new(frame: SettingsFrame, source: Destination, destination: Destination) -> Result<Self> {
+        let image = frame.canvas.snapshot()?;
         Ok(Self {
-            canvas,
+            frame,
             image,
             current: source.pose(),
             from: source.pose(),
@@ -62,7 +62,13 @@ impl Slide {
             self.started = Instant::now();
         }
     }
-    fn update(&mut self, now: Instant, hwnd: HWND, pos: POINT) -> Result<bool> {
+    fn update(
+        &mut self,
+        now: Instant,
+        hwnd: HWND,
+        pos: POINT,
+        backdrop: &backdrop::Backdrop,
+    ) -> Result<bool> {
         let opening = self.destination == Destination::Visible;
         let t = motion::fraction(
             now.saturating_duration_since(self.started),
@@ -74,9 +80,10 @@ impl Slide {
         let scale = lerp(self.from.scale, end.scale);
         let opacity = lerp(self.from.opacity, end.opacity);
         // Keep the bottom edge anchored; do not resize the native window.
-        self.canvas
+        self.frame
+            .canvas
             .draw_snapshot(&self.image, scale, (1. - scale) * 0.5, opacity)?;
-        self.canvas.present(hwnd, pos)?;
+        backdrop.present(hwnd, &self.frame.canvas, pos, scale, opacity)?;
         self.current = Pose { scale, opacity };
         Ok(t >= 1.)
     }
@@ -89,9 +96,10 @@ impl App {
         let slide = self.slide.take();
         if destination == Destination::Visible {
             if let Some(slide) = slide {
-                self.settings_canvas = Some(slide.canvas);
+                self.settings_canvas = Some(slide.frame);
             }
         } else {
+            self.backdrop.clear();
             self.settings_canvas = None;
         }
         unsafe {
@@ -112,7 +120,7 @@ impl App {
         let pos = self.position();
         if let Some(slide) = self.slide.as_mut() {
             let dest = slide.destination;
-            match slide.update(now, self.hwnd, pos) {
+            match slide.update(now, self.hwnd, pos, &self.backdrop) {
                 Ok(true) => self.finish_slide(dest),
                 Ok(false) => {}
                 Err(e) => {
@@ -143,12 +151,12 @@ impl App {
         if let Some(slide) = &mut self.slide {
             slide.redirect(dest);
         } else {
-            let (canvas, pos) = match self.settings_canvas.take() {
+            let (frame, pos) = match self.settings_canvas.take() {
                 Some(canvas) if source == Destination::Visible => (canvas, self.position()),
                 _ => self.layout()?,
             };
-            let mut slide = Slide::new(canvas, source, dest)?;
-            slide.update(slide.started, self.hwnd, pos)?;
+            let mut slide = Slide::new(frame, source, dest)?;
+            slide.update(slide.started, self.hwnd, pos, &self.backdrop)?;
             self.slide = Some(slide);
         }
         Ok(())
@@ -203,7 +211,10 @@ impl App {
     pub(super) fn slide_coords(&self, x: f32, y: f32) -> (f32, f32) {
         if let Some(slide) = &self.slide {
             let s = slide.current.scale;
-            return (478. + (x - 478.) / s, 706. + (y - 706.) / s);
+            return (
+                WIDTH * 0.5 + (x - WIDTH * 0.5) / s,
+                HEIGHT + (y - HEIGHT) / s,
+            );
         }
         (x, y)
     }

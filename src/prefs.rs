@@ -62,6 +62,7 @@ impl Prefs {
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         tmp.write_all(&serde_json::to_vec_pretty(&self)?)?;
         tmp.persist(path)?;
+        log_event!("SETTINGS saved={self:?}");
         Ok(())
     }
     pub fn shortcut(self) -> String {
@@ -125,6 +126,7 @@ pub fn startup() -> bool {
     }
 }
 pub fn set_startup(on: bool) -> Result<()> {
+    log_event!("SETTINGS set startup={on}");
     unsafe {
         if on {
             let cmd = command()?;

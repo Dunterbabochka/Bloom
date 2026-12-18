@@ -165,6 +165,7 @@ fn native_window_and_conversion() -> Result<()> {
     let hwnd = window(instance, icon, false)?;
     let popup = window(instance, icon, true)?;
     let mut app = App {
+        tools: Default::default(),
         hwnd,
         popup,
         tray: Tray::new(hwnd, icon)?,
@@ -189,6 +190,19 @@ fn native_window_and_conversion() -> Result<()> {
     app.slide_tick(Instant::now() + Duration::from_millis(85))?;
     app.slide_tick(end())?;
     ensure!(app.slide.is_none() && unsafe { IsWindowVisible(hwnd).as_bool() });
+    // WindowFromPoint tests the topmost window on the desktop. Windows can
+    // deny SetForegroundWindow when a test runs from a background terminal.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        )?;
+    }
     let pos = app.position();
     let hit = |x: f32, y: f32| unsafe {
         WindowFromPoint(POINT {

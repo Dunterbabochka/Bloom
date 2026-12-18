@@ -137,6 +137,7 @@ impl App {
     }
 
     fn transition(&mut self, source: Destination, dest: Destination) -> Result<()> {
+        log_event!("WINDOW {source:?} -> {dest:?}");
         self.timer(PREVIEW, 0);
         self.demo_start = None;
         self.settings.demo_progress = 1.;

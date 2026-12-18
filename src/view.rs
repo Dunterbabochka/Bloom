@@ -44,7 +44,7 @@ fn petals(c: &Canvas, wheel: &Wheel, dark: bool) -> Result<()> {
         ([0x354265, 0x101833], 0x8597bb, WHITE, 0x87ceff)
     };
     for (i, f) in wheel.targets.iter().enumerate() {
-        let (dx, dy) = direction(i, wheel.targets.len());
+        let (dx, dy) = direction(i);
         let on = wheel.active == Some(*f);
         let expansion = wheel.expansion(i);
         let tint = if on {
@@ -62,7 +62,18 @@ fn petals(c: &Canvas, wheel: &Wheel, dark: bool) -> Result<()> {
             mix(edge, WHITE, tint),
         )?;
         let fg = mix(icon, WHITE, tint);
-        if *f == Format::Mp3 {
+        if f.is_video() {
+            c.line(
+                &[
+                    (x - 5., y - 9.),
+                    (x + 9., y),
+                    (x - 5., y + 9.),
+                    (x - 5., y - 9.),
+                ],
+                2.,
+                fg,
+            )?;
+        } else if !f.is_image() {
             for (i, h) in [3., 7., 10., 6., 3.].iter().enumerate() {
                 let xx = x - 8. + 4. * i as f32;
                 c.line(&[(xx, y - h), (xx, y + h)], 2., fg)?;
@@ -110,14 +121,13 @@ fn petals(c: &Canvas, wheel: &Wheel, dark: bool) -> Result<()> {
     }
     if let Some((options, progress)) = wheel.strip() {
         c.opacity(progress, || {
-            for (i, s) in options.iter().enumerate() {
-                let h = 24. + 8. * progress;
-                let b = [
-                    -139. + 94. * i as f32,
-                    crate::wheel::STRIP_BOTTOM - h,
-                    90.,
-                    h,
-                ];
+            for (i, s) in options.labels.iter().enumerate() {
+                let mut b = options.button(i);
+                let d = 8. * (1. - progress);
+                if b[1] < 0. {
+                    b[1] += d;
+                }
+                b[3] -= d;
                 let on = i == wheel.preset;
                 c.panel(b, 16., if on { BLUE } else { face }, edge)?;
                 c.text(
@@ -142,10 +152,12 @@ fn center(c: &Canvas, wheel: &Wheel, thumb: Option<&Thumbnail>) -> Result<()> {
     } else {
         c.text(
             [-20., -22., 40., 26.],
-            if wheel.source == Format::Wav {
-                "♫"
-            } else {
+            if wheel.source.is_image() {
                 "▧"
+            } else if wheel.source.is_video() {
+                "▶"
+            } else {
+                "♫"
             },
             17.,
             WHITE,
@@ -153,15 +165,9 @@ fn center(c: &Canvas, wheel: &Wheel, thumb: Option<&Thumbnail>) -> Result<()> {
             true,
         )?;
     }
-    c.panel([-16., 4., 32., 15.], 7., [0x10173a; 2], 0)?;
-    c.text(
-        [-16., 4., 32., 15.],
-        wheel.source.name(),
-        10.,
-        WHITE,
-        true,
-        true,
-    )?;
+    let badge = [-18., 4., 36., 15.];
+    c.panel(badge, 7., [0x10173a; 2], 0)?;
+    c.text(badge, wheel.source.name(), 10., WHITE, true, true)?;
     Ok(())
 }
 
@@ -222,6 +228,70 @@ fn draw_status(c: &Canvas, n: u8, text: &str, dark: bool, progress: f32) -> Resu
 }
 
 #[test]
+fn video_menus() -> Result<()> {
+    let _apt = crate::Apartment::sta()?;
+    let c = Canvas::new(900., 600., 1.)?;
+    c.begin();
+    c.panel([0., 0., 900., 600.], 0., [0x173e89, 0x231843], 0)?;
+    for i in 0..5 {
+        let mut menu = Wheel::new(Format::Mp4);
+        menu.animate = false;
+        let (x, y) = direction(i);
+        let now = std::time::Instant::now();
+        menu.hover(x * 63., y * 63., now);
+        menu.hover(
+            x * 63.,
+            y * 63.,
+            now + std::time::Duration::from_millis(350),
+        );
+        c.transform(
+            150. + (i % 3) as f32 * 300.,
+            150. + (i / 3) as f32 * 300.,
+            1.,
+        );
+        wheel(&c, &menu, i % 2 == 0, None, 1.)?;
+    }
+    c.transform(750., 450., 1.);
+    status(&c, 48, "MP4 → WEBM · ≈2:31", true, 1.)?;
+    c.finish()?;
+    if let Some(dir) = std::env::var_os("BLOOM_RENDER_DIR") {
+        let file = std::fs::File::create(std::path::PathBuf::from(dir).join("Video.png"))?;
+        let mut enc = png::Encoder::new(file, c.width, c.height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.write_header()?.write_image_data(&c.pixels()?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn media_menus() -> Result<()> {
+    let _apt = crate::Apartment::sta()?;
+    let c = Canvas::new(600., 300., 1.5)?;
+    c.begin();
+    c.panel([0., 0., 600., 300.], 0., [0x173e89, 0x231843], 0)?;
+    for (i, format) in [Format::Opus, Format::Webm].into_iter().enumerate() {
+        let mut menu = Wheel::new(format);
+        menu.animate = false;
+        if format.is_video() {
+            let now = std::time::Instant::now();
+            menu.hover(-32., -55., now);
+            menu.hover(-32., -55., now + std::time::Duration::from_millis(350));
+            assert!(menu.options);
+        }
+        c.transform(150. + i as f32 * 300., 150., 1.);
+        wheel(&c, &menu, i == 0, None, 1.)?;
+    }
+    c.finish()?;
+    if let Some(dir) = std::env::var_os("BLOOM_RENDER_DIR") {
+        let file = std::fs::File::create(std::path::PathBuf::from(dir).join("Media.png"))?;
+        let mut enc = png::Encoder::new(file, c.width, c.height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.write_header()?.write_image_data(&c.pixels()?)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn motion_frames() -> Result<()> {
     use std::time::{Duration, Instant};
     let _apt = crate::Apartment::sta()?;
@@ -234,7 +304,7 @@ fn motion_frames() -> Result<()> {
             let frame = Canvas::new(300., 300., scale)?;
             frame.begin();
             frame.transform(150., 150., 1.);
-            frame.input_area(true, false)?;
+            frame.input_area(None)?;
             wheel(&frame, &menu, true, None, reveal)?;
             frame.finish()?;
             let pixels = frame.pixels()?;

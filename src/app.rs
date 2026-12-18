@@ -48,6 +48,7 @@ const PROBE_READY: u32 = WM_APP + 20;
 const WM_MOUSELEAVE: u32 = 0x02a3;
 
 pub fn warn(text: &str) {
+    log_event!("WARNING {text}");
     unsafe {
         MessageBoxW(
             None,
@@ -168,6 +169,7 @@ impl Tray {
             let result = (|| -> Result<i32> {
                 AppendMenuW(menu, MF_STRING, 1, w!("Настройки"))?;
                 AppendMenuW(menu, MF_STRING, 2, w!("Выбрать файл…"))?;
+                AppendMenuW(menu, MF_STRING, 4, w!("Открыть папку логов"))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
                 AppendMenuW(menu, MF_STRING, 3, w!("Выход"))?;
                 let _ = SetForegroundWindow(hwnd);
@@ -203,6 +205,7 @@ struct Probe {
     receiver: Receiver<Option<PathBuf>>,
 }
 struct App {
+    tools: crate::media::Tools,
     hwnd: HWND,
     popup: HWND,
     tray: Tray,
@@ -221,6 +224,7 @@ struct App {
 }
 impl App {
     fn register(&mut self, p: Prefs) -> Result<()> {
+        log_event!("HOTKEY registering {}", p.shortcut());
         let next = if self.key_id == 10 { 11 } else { 10 };
         let mut mods = MOD_NOREPEAT | MOD_ALT;
         if p.use_control {
@@ -237,6 +241,7 @@ impl App {
             }
         }
         self.key_id = next;
+        log_event!("HOTKEY registered {}", p.shortcut());
         Ok(())
     }
     fn position(&self) -> POINT {
@@ -311,12 +316,15 @@ impl App {
         }
     }
     fn close_menu(&mut self) {
+        log_event!("MENU closed");
         self.timer(TICK, 0);
         self.overlay = None;
     }
     fn open(&mut self, path: PathBuf, point: POINT, held: bool) -> Result<()> {
         if self.overlay.is_none() {
+            log_event!("MENU open file={} held={held}", path.display());
             self.overlay = Some(Overlay::new(
+                self.tools.clone(),
                 self.popup,
                 path,
                 self.settings.prefs,
@@ -329,13 +337,17 @@ impl App {
     }
     fn pick(&mut self) -> Result<()> {
         if self.overlay.is_none() {
+            log_event!("PICK dialog opened");
             if let Some(path) = shell::pick(self.hwnd)? {
                 self.open(path, cursor(), false)?;
+            } else {
+                log_event!("PICK cancelled");
             }
         }
         Ok(())
     }
     fn probe(&mut self) {
+        log_event!("HOTKEY pressed busy={}", self.busy());
         if self.probe.is_some() || self.overlay.is_some() || self.settings.recording {
             return;
         }
@@ -374,6 +386,11 @@ impl App {
         };
         let point = probe.point;
         let timely = probe.started.elapsed() < Duration::from_millis(1400);
+        log_event!(
+            "SHELL lookup found={} elapsed={:?} timely={timely}",
+            found.is_some(),
+            probe.started.elapsed()
+        );
         self.probe = None;
         self.timer(PROBE, 0);
         if timely && self.overlay.is_none() {
@@ -473,6 +490,7 @@ impl App {
             p.replace_original = segment_at(SAVE, x, 2) == 1;
         } else if hit(DEMO) {
             self.settings.demo = segment_at(DEMO, x, 3);
+            log_event!("SETTINGS preview={}", self.settings.demo);
             self.settings.wheel = crate::wheel::Wheel::new(crate::convert::Format::Jpg);
             if self.settings.wheel.animate {
                 self.demo_start = Some(Instant::now());
@@ -611,11 +629,15 @@ impl App {
                     WM_RBUTTONUP => self.tray.menu()?,
                     _ => 0,
                 };
+                if command != 0 {
+                    log_event!("TRAY command={command}");
+                }
                 match command {
                     1 => self.show()?,
                     2 => self.pick()?,
                     3 if self.busy() => warn("Дождитесь завершения конвертации."),
                     3 => unsafe { PostQuitMessage(0) },
+                    4 => crate::logging::open_folder()?,
                     _ => {}
                 }
             }
@@ -681,8 +703,10 @@ impl App {
 pub fn run() -> Result<()> {
     let _apt = Apartment::sta()?;
     let silent = std::env::args_os().any(|a| a == "--tray");
+    log_event!("APP tray={silent}");
     unsafe {
         if let Ok(existing) = FindWindowW(CLASS, None) {
+            log_event!("APP existing instance found");
             if !silent {
                 PostMessageW(Some(existing), SHOW, WPARAM(0), LPARAM(0))?;
             }
@@ -696,11 +720,13 @@ pub fn run() -> Result<()> {
             warn(&format!("Не удалось прочитать настройки. {e}"));
             Prefs::default()
         });
+        log_event!("SETTINGS loaded={prefs:?} startup={}", prefs::startup());
         TASKBAR.store(
             RegisterWindowMessageW(w!("TaskbarCreated")),
             std::sync::atomic::Ordering::Relaxed,
         );
         let mut app = App {
+            tools: Default::default(),
             hwnd,
             popup,
             tray: Tray::new(hwnd, icon)?,

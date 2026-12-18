@@ -25,8 +25,8 @@ pub fn pick(owner: HWND) -> Result<Option<PathBuf>> {
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetTitle(w!("Bloom — выберите файл"))?;
         dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC {
-            pszName: w!("Изображения и звук"),
-            pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.tiff;*.tif;*.gif;*.ico;*.jxr;*.wav"),
+            pszName: w!("Изображения, аудио и видео"),
+            pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.tiff;*.tif;*.gif;*.ico;*.jxr;*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.opus;*.mp4;*.mkv;*.mov;*.webm;*.avi;*.wmv"),
         }])?;
         if let Err(e) = dialog.Show(Some(owner)) {
             if e.code() == ERROR_CANCELLED.to_hresult() {

@@ -197,8 +197,8 @@ impl Settings {
 
         let lines = if p.replace_original {
             [
-                "После проверки результата Bloom отправит исходный",
-                "файл в корзину.",
+                "После проверки исходник попадёт в корзину.",
+                "При извлечении MP3 видео всегда сохраняется.",
             ]
         } else {
             [
@@ -369,7 +369,7 @@ fn header(c: &Canvas, ink: u32, dark: bool) -> Result<()> {
         }
     }
     for i in 0..6 {
-        let (x, y) = direction(i, 6);
+        let (x, y) = direction(i);
         c.panel(
             [68. + x * 11., 26. + y * 11., 12., 12.],
             6.,

@@ -143,7 +143,7 @@ impl Canvas {
 
     // Zero alpha lets the mouse reach Explorer through a layered window.
     // The tiny backing belongs only to the live selector, outside its fade layer.
-    pub fn input_area(&self, multiple: bool, options: bool) -> Result<()> {
+    pub fn input_area(&self, options: Option<Box2>) -> Result<()> {
         unsafe {
             let brush = self.rt.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
@@ -152,28 +152,16 @@ impl Canvas {
                 },
                 None,
             )?;
-            if multiple {
-                self.rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: pt(0., 0.),
-                        radiusX: 106.,
-                        radiusY: 106.,
-                    },
-                    &brush,
-                );
-            } else {
-                self.rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: rect([-40., -105., 80., 129.]),
-                        radiusX: 30.,
-                        radiusY: 30.,
-                    },
-                    &brush,
-                );
-            }
-            if options {
-                self.rt
-                    .FillRectangle(&rect([-139., crate::wheel::STRIP_TOP, 278., 74.]), &brush);
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(0., 0.),
+                    radiusX: 106.,
+                    radiusY: 106.,
+                },
+                &brush,
+            );
+            if let Some(area) = options {
+                self.rt.FillRectangle(&rect(area), &brush);
             }
         }
         Ok(())

@@ -1,6 +1,6 @@
 use crate::{
     canvas::Canvas,
-    convert::{self, Format, Output},
+    convert::{self, Format, Output, Progress},
     imaging::{self, Thumbnail},
     motion::{fraction, out},
     prefs::Prefs,
@@ -12,9 +12,8 @@ use anyhow::Result;
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicU8, Ordering},
         mpsc::{channel, Receiver, TryRecvError},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -25,6 +24,7 @@ use windows::Win32::{
 };
 
 pub struct Overlay {
+    tools: crate::media::Tools,
     hwnd: HWND,
     path: PathBuf,
     canvas: Canvas,
@@ -47,7 +47,7 @@ enum State {
     Closing(f32),
     Working {
         from: f32,
-        progress: Arc<AtomicU8>,
+        progress: Arc<Mutex<Progress>>,
         label: String,
         result: Receiver<Result<Output>>,
     },
@@ -60,7 +60,7 @@ enum State {
 enum Frame {
     Flower(f32),
     Status {
-        value: u8,
+        value: Progress,
         reveal: f32,
         opacity: f32,
     },
@@ -83,7 +83,7 @@ fn closing(from: f32, elapsed: Duration, animate: bool) -> f32 {
     }
 }
 
-fn working(from: f32, elapsed: Duration, value: u8, animate: bool) -> Frame {
+fn working(from: f32, elapsed: Duration, value: Progress, animate: bool) -> Frame {
     let remaining = closing(from, elapsed, animate);
     if remaining > 0. {
         return Frame::Flower(remaining);
@@ -110,7 +110,7 @@ fn done(elapsed: Duration, animate: bool) -> Option<Frame> {
         return None;
     }
     Some(Frame::Status {
-        value: 100,
+        value: 100.into(),
         reveal: if animate { fraction(elapsed, 180) } else { 1. },
         opacity: 1. - fraction(fade, 150).powi(2),
     })
@@ -123,7 +123,14 @@ pub fn held(p: Prefs) -> bool {
     down(p.hotkey as u32) && down(VK_MENU.0.into()) && (!p.use_control || down(VK_CONTROL.0.into()))
 }
 impl Overlay {
-    pub fn new(hwnd: HWND, path: PathBuf, prefs: Prefs, origin: POINT, held: bool) -> Result<Self> {
+    pub fn new(
+        tools: crate::media::Tools,
+        hwnd: HWND,
+        path: PathBuf,
+        prefs: Prefs,
+        origin: POINT,
+        held: bool,
+    ) -> Result<Self> {
         let source = Format::parse(&path)?;
         let (area, dpi) = crate::app::screen(origin);
         let scale = dpi * prefs.scale as f32 / 100.;
@@ -133,7 +140,7 @@ impl Overlay {
             y: (origin.y - r).clamp(area.top, (area.bottom - r * 2).max(area.top)),
         };
         let (tx, loading) = channel();
-        if source != Format::Wav {
+        if source.is_image() {
             let input = path.clone();
             thread::spawn(move || {
                 if let Ok(_apt) = Apartment::mta() {
@@ -144,6 +151,7 @@ impl Overlay {
             });
         }
         let mut menu = Self {
+            tools,
             hwnd,
             path,
             canvas: Canvas::new(300., 300., scale)?,
@@ -178,7 +186,7 @@ impl Overlay {
         c.transform(150., 150., 1.);
         let dark = self.dark;
         if matches!(self.state, State::Menu) {
-            c.input_area(self.wheel.targets.len() > 1, self.wheel.options)?;
+            c.input_area(self.wheel.option_area())?;
         }
         match frame {
             Frame::Flower(reveal) => {
@@ -193,7 +201,16 @@ impl Overlay {
                     State::Working { label, .. } | State::Done(label) => label,
                     _ => unreachable!(),
                 };
-                c.opacity(opacity, || view::status(c, value, label, dark, reveal))?;
+                let timed;
+                let label = if let Some(seconds) = value.remaining {
+                    timed = format!("{label} · ≈{}:{:02}", seconds / 60, seconds % 60);
+                    &timed
+                } else {
+                    label
+                };
+                c.opacity(opacity, || {
+                    view::status(c, value.percent, label, dark, reveal)
+                })?;
             }
             Frame::Blank => {}
         }
@@ -251,6 +268,9 @@ impl Overlay {
     }
 
     pub fn cancel(&mut self) -> bool {
+        if matches!(self.state, State::Menu) {
+            log_event!("MENU cancelled");
+        }
         match self.state {
             State::Working { .. } | State::Closing(_) => true,
             State::Menu if self.wheel.animate => {
@@ -269,10 +289,12 @@ impl Overlay {
         let Some((target, preset)) = self.wheel.hit(x, y) else {
             return Ok(self.cancel());
         };
+        log_event!("MENU selected {} preset={preset}", target.name());
         let (tx, result) = channel();
-        let progress = Arc::new(AtomicU8::new(0));
+        let progress = Arc::new(Mutex::new(Progress::default()));
         let worker = progress.clone();
         let path = self.path.clone();
+        let tools = self.tools.clone();
         let replace = self.prefs.replace_original;
         self.state = State::Working {
             from: self.begin_exit(),
@@ -283,8 +305,9 @@ impl Overlay {
         // Start encoding immediately, independently of the closing animation.
         thread::spawn(move || {
             let _ = tx.send(Apartment::mta().and_then(|_apt| {
-                convert::run(&path, target, preset, replace, |v| {
-                    worker.store(v.min(99), Ordering::Relaxed)
+                convert::run(&tools, &path, target, preset, replace, |mut v| {
+                    v.percent = v.percent.min(99);
+                    *worker.lock().unwrap() = v;
                 })
             }));
         });
@@ -347,7 +370,7 @@ impl Overlay {
                 }
                 Err(TryRecvError::Disconnected) => anyhow::bail!("Поток конвертации завершился."),
                 Err(TryRecvError::Empty) => {
-                    working(*from, elapsed, progress.load(Ordering::Relaxed), animate)
+                    working(*from, elapsed, *progress.lock().unwrap(), animate)
                 }
             },
             State::Done(_) => {
@@ -378,11 +401,11 @@ fn transition_timing() {
     assert_eq!(opening(ms(0), false), 1.);
     assert_eq!(closing(0.5, ms(0), true), 0.5);
     assert_eq!(closing(1., ms(120), true), 0.);
-    assert_eq!(working(1., ms(299), 5, true), Frame::Blank);
+    assert_eq!(working(1., ms(299), 5.into(), true), Frame::Blank);
     assert_eq!(
-        working(1., ms(450), 42, true),
+        working(1., ms(450), 42.into(), true),
         Frame::Status {
-            value: 42,
+            value: 42.into(),
             reveal: 1.,
             opacity: 1.
         }
@@ -390,7 +413,7 @@ fn transition_timing() {
     assert_eq!(
         done(ms(90), true),
         Some(Frame::Status {
-            value: 100,
+            value: 100.into(),
             reveal: 0.5,
             opacity: 1.
         })

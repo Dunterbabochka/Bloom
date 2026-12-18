@@ -1,8 +1,11 @@
 #![windows_subsystem = "windows"]
+#[macro_use]
+mod logging;
 mod audio;
 mod canvas;
 mod convert;
 mod imaging;
+mod media;
 mod motion;
 mod prefs;
 mod shell;
@@ -32,7 +35,10 @@ impl Drop for Apartment {
 mod app;
 mod overlay;
 fn main() {
+    logging::init();
     if let Err(e) = app::run() {
+        log_event!("ERROR unhandled: {e:#}");
         app::warn(&format!("{e:#}"));
     }
+    log_event!("APP exit");
 }

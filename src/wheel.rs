@@ -19,16 +19,51 @@ pub struct Wheel {
     last_tick: Instant,
 }
 
-// Keep the bottom of the strip above an expanded vertical MP3 petal.
-pub const STRIP_BOTTOM: f32 = -117.;
-pub const STRIP_TOP: f32 = STRIP_BOTTOM - 32.;
+// Leave space between the expanded petals and the option strip.
+const STRIP_TOP: f32 = -149.;
 
-pub fn direction(index: usize, count: usize) -> (f32, f32) {
-    let angle = if count == 1 {
-        -90.
-    } else {
-        -60. + index as f32 * 360. / count as f32
-    };
+// Keep both video options reachable without crossing a neighbouring petal.
+#[derive(Clone, Copy)]
+pub struct Strip {
+    pub labels: &'static [&'static str],
+    petal: usize,
+}
+
+impl Strip {
+    pub fn button(self, index: usize) -> [f32; 4] {
+        if self.labels.len() == 3 {
+            return [-139. + 94. * index as f32, STRIP_TOP, 90., 32.];
+        }
+        let right = self.petal < 3;
+        if matches!(self.petal, 1 | 4) {
+            let x = if right { 78. } else { -148. };
+            return [x, if index == 0 { -94. } else { 62. }, 70., 32.];
+        }
+        let x = if right { -45. } else { -139. };
+        let y = if matches!(self.petal, 2 | 3) {
+            117.
+        } else {
+            STRIP_TOP
+        };
+        [x + 94. * index as f32, y, 90., 32.]
+    }
+
+    fn backing(self) -> [f32; 4] {
+        let [x, y, w, _] = self.button(0);
+        if self.labels.len() == 2 && matches!(self.petal, 1 | 4) {
+            return [x, y, w, 188.];
+        }
+        [
+            x,
+            if y < 0. { y } else { 75. },
+            self.labels.len() as f32 * 94. - 4.,
+            74.,
+        ]
+    }
+}
+
+pub fn direction(index: usize) -> (f32, f32) {
+    let angle = -60. + index as f32 * 60.;
     let (y, x) = angle.to_radians().sin_cos();
     (x, y)
 }
@@ -89,14 +124,27 @@ impl Wheel {
         self.petals[i].amount()
     }
 
-    pub fn strip(&self) -> Option<([&'static str; 3], f32)> {
-        Some((self.strip_format?.options()?, self.strip.amount()))
+    pub fn strip(&self) -> Option<(Strip, f32)> {
+        let f = self.strip_format?;
+        let strip = Strip {
+            labels: f.options()?,
+            petal: self.targets.iter().position(|&target| target == f)?,
+        };
+        Some((strip, self.strip.amount()))
+    }
+
+    pub fn option_area(&self) -> Option<[f32; 4]> {
+        if !self.options {
+            return None;
+        }
+        Some(self.strip()?.0.backing())
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<(Format, usize)> {
-        if self.options && (STRIP_TOP..=STRIP_BOTTOM).contains(&y) {
-            for i in 0..3 {
-                if (x - (i as f32 - 1.) * 94.).abs() <= 45. {
+        if self.options {
+            let (strip, _) = self.strip()?;
+            for i in 0..strip.labels.len() {
+                if crate::canvas::inside(strip.button(i), x, y) {
                     return Some((self.active?, i));
                 }
             }
@@ -105,7 +153,7 @@ impl Wheel {
             return None;
         }
         self.targets.iter().enumerate().find_map(|(i, f)| {
-            let (dx, dy) = direction(i, self.targets.len());
+            let (dx, dy) = direction(i);
             in_petal(x * dx + y * dy, y * dx - x * dy, self.expansion(i)).then_some((*f, 1))
         })
     }
@@ -133,6 +181,9 @@ impl Wheel {
             self.preset = preset;
             if now.duration_since(self.since) >= Duration::from_millis(350) && f.options().is_some()
             {
+                if !self.options {
+                    log_event!("MENU options {}", f.name());
+                }
                 self.options = true;
                 self.strip_format = Some(f);
             }
@@ -175,9 +226,13 @@ fn petal_choices() {
     use Format::*;
     let mut wheel = Wheel::new(Jpg);
     let start = Instant::now();
-    for (i, f) in wheel.targets.iter().enumerate() {
-        let (x, y) = direction(i, 6);
-        assert_eq!(wheel.hit(x * 63., y * 63.), Some((*f, 1)));
+    for source in [Jpg, Wav, Mp3, Opus, Mp4, Webm] {
+        let menu = Wheel::new(source);
+        assert_eq!(menu.targets.len(), 6);
+        for (i, f) in menu.targets.iter().enumerate() {
+            let (x, y) = direction(i);
+            assert_eq!(menu.hit(x * 63., y * 63.), Some((*f, 1)));
+        }
     }
     assert!(wheel.hover(32., -55., start));
     assert!(!wheel.options);
@@ -185,7 +240,53 @@ fn petal_choices() {
     assert_eq!(wheel.hit(94., -125.), Some((Png, 2)));
     wheel.hover(0., 0., start + Duration::from_millis(400));
     assert_eq!(wheel.hit(94., -125.), None);
-    assert_eq!(Wheel::new(Wav).hit(0., -65.), Some((Mp3, 1)));
+    for (source, x) in [(Wav, 32.), (Mp4, -32.)] {
+        let mut menu = Wheel::new(source);
+        let start = Instant::now();
+        menu.hover(x, -55., start);
+        menu.hover(x, -55., start + Duration::from_millis(350));
+        assert_eq!(menu.hit(x, -55.), Some((Mp3, 1)));
+        assert_eq!(menu.hit(94., -125.), Some((Mp3, 2)));
+    }
+}
+
+#[test]
+fn video_selection_defaults_to_full_and_both_buttons_are_reachable() {
+    for source in [Format::Mp4, Format::Webm] {
+        for (i, format) in source
+            .targets()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, f)| f.is_video())
+        {
+            for preset in [0, 1] {
+                let mut wheel = Wheel::new(source);
+                wheel.animate = false;
+                let start = Instant::now();
+                let (dx, dy) = direction(i);
+                let (x, y) = (dx * 63., dy * 63.);
+                assert_eq!(wheel.hit(x, y), Some((format, 1)));
+                wheel.hover(x, y, start);
+                wheel.hover(x, y, start + Duration::from_millis(349));
+                assert!(!wheel.options);
+                wheel.hover(x, y, start + Duration::from_millis(350));
+                let strip = wheel.strip().unwrap().0;
+                assert_eq!(strip.labels, ["Быстро", "Полный"]);
+                assert_eq!(wheel.preset, 1);
+                let [left, top, width, height] = strip.button(preset);
+                let end = (left + width / 2., top + height / 2.);
+                for step in 1..=10 {
+                    let t = step as f32 / 10.;
+                    wheel.hover(
+                        x + (end.0 - x) * t,
+                        y + (end.1 - y) * t,
+                        start + Duration::from_millis(350 + step * 20),
+                    );
+                }
+                assert_eq!(wheel.hit(end.0, end.1), Some((format, preset)));
+            }
+        }
+    }
 }
 
 #[test]

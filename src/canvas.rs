@@ -17,6 +17,8 @@ use windows::{
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
+mod mode_bar;
+
 pub type Box2 = [f32; 4];
 pub fn inside([x, y, w, h]: Box2, px: f32, py: f32) -> bool {
     (x..x + w).contains(&px) && (y..y + h).contains(&py)
@@ -139,6 +141,90 @@ impl Canvas {
             self.rt.SetTransform(&original);
             result
         }
+    }
+
+    // Project a petal rotating around its own radial axis. The text and
+    // artwork share a transform and switch sides when the edge faces us.
+    pub fn fold(
+        &self,
+        x: f32,
+        y: f32,
+        width: f32,
+        paint: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if width >= 1. {
+            return paint();
+        }
+        if width < 0.015 {
+            return Ok(());
+        }
+        unsafe {
+            let mut original = Matrix3x2::default();
+            self.rt.GetTransform(&mut original);
+            let k = original.M11 * (1. - width);
+            self.rt.SetTransform(&Matrix3x2 {
+                M11: original.M11 - k * y * y,
+                M12: k * x * y,
+                M21: k * x * y,
+                M22: original.M22 - k * x * x,
+                ..original
+            });
+            let result = paint();
+            self.rt.SetTransform(&original);
+            result
+        }
+    }
+
+    pub fn progress_arc(&self, radius: f32, fraction: f32) -> Result<()> {
+        let (sin, cos) = (fraction * std::f32::consts::TAU).sin_cos();
+        let end = pt(radius * sin, -radius * cos);
+        let brush = self.gradient(
+            [-radius, -radius, 2. * radius, 2. * radius],
+            [0xffffff, 0x59f2ff],
+        )?;
+        unsafe {
+            if fraction >= 1. {
+                self.rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(0., 0.),
+                        radiusX: radius,
+                        radiusY: radius,
+                    },
+                    &brush,
+                    2.6,
+                    None,
+                );
+            } else {
+                let path = self.factory.CreatePathGeometry()?;
+                let sink = path.Open()?;
+                sink.BeginFigure(pt(0., -radius), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: end,
+                    size: D2D_SIZE_F {
+                        width: radius,
+                        height: radius,
+                    },
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: if fraction > 0.5 {
+                        D2D1_ARC_SIZE_LARGE
+                    } else {
+                        D2D1_ARC_SIZE_SMALL
+                    },
+                    rotationAngle: 0.,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                sink.Close()?;
+                self.rt.DrawGeometry(&path, &brush, 2.6, None);
+            }
+        }
+        self.glow(
+            [-24., -24., 48., 48.],
+            24.,
+            [end.X, end.Y, 8., 8.],
+            0x82ffff,
+            0.95,
+        )?;
+        self.panel([end.X - 2., end.Y - 2., 4., 4.], 2., [0xffffff; 2], 0)
     }
 
     // Zero alpha lets the mouse reach Explorer through a layered window.
@@ -331,11 +417,26 @@ impl Canvas {
         Ok(())
     }
     pub fn line(&self, points: &[(f32, f32)], width: f32, color: u32) -> Result<()> {
+        self.line_at((0., 0.), points, width, color)
+    }
+
+    pub fn line_at(
+        &self,
+        (x, y): (f32, f32),
+        points: &[(f32, f32)],
+        width: f32,
+        color: u32,
+    ) -> Result<()> {
         let brush = self.brush(color)?;
         for p in points.windows(2) {
             unsafe {
-                self.rt
-                    .DrawLine(pt(p[0].0, p[0].1), pt(p[1].0, p[1].1), &brush, width, None);
+                self.rt.DrawLine(
+                    pt(x + p[0].0, y + p[0].1),
+                    pt(x + p[1].0, y + p[1].1),
+                    &brush,
+                    width,
+                    None,
+                );
             }
         }
         Ok(())
@@ -379,11 +480,18 @@ impl Canvas {
         }
         Ok(())
     }
-    pub fn petal(&self, x: f32, y: f32, expansion: f32, colors: [u32; 2], edge: u32) -> Result<()> {
-        let s = 1. + 0.12 * expansion;
+    pub fn petal(
+        &self,
+        x: f32,
+        y: f32,
+        shape: crate::wheel::PetalShape,
+        colors: [u32; 2],
+        edge: u32,
+    ) -> Result<()> {
         let p = |a: f32, b: f32| {
-            let d = 63. + 6. * expansion + (a - 42.) * s;
-            pt(d * x - (b - 40.) * s * y, d * y + (b - 40.) * s * x)
+            let d = shape.distance + (a - 42.) * shape.length;
+            let across = (b - 40.) * shape.width;
+            pt(d * x - across * y, d * y + across * x)
         };
         unsafe {
             let path = self.factory.CreatePathGeometry()?;

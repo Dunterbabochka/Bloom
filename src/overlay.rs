@@ -5,7 +5,7 @@ use crate::{
     motion::{fraction, out},
     prefs::Prefs,
     view,
-    wheel::Wheel,
+    wheel::{ModeBar, Wheel},
     Apartment,
 };
 use anyhow::Result;
@@ -32,6 +32,7 @@ pub struct Overlay {
     wheel: Wheel,
     origin: POINT,
     pos: POINT,
+    center_y: f32,
     scale: f32,
     held: bool,
     prefs: Prefs,
@@ -134,10 +135,12 @@ impl Overlay {
         let source = Format::parse(&path)?;
         let (area, dpi) = crate::app::screen(origin);
         let scale = dpi * prefs.scale as f32 / 100.;
+        let center_y = 150. + if source.is_video() { ModeBar::LIFT } else { 0. };
         let r = (150. * scale).ceil() as i32;
+        let top = (center_y * scale).ceil() as i32;
         let pos = POINT {
             x: (origin.x - r).clamp(area.left, (area.right - r * 2).max(area.left)),
-            y: (origin.y - r).clamp(area.top, (area.bottom - r * 2).max(area.top)),
+            y: (origin.y - top).clamp(area.top, (area.bottom - top - r).max(area.top)),
         };
         let (tx, loading) = channel();
         if source.is_image() {
@@ -150,15 +153,21 @@ impl Overlay {
                 }
             });
         }
+        let wheel = if source.is_video() {
+            Wheel::with_size(source, path.metadata().ok().map(|m| m.len()))
+        } else {
+            Wheel::new(source)
+        };
         let mut menu = Self {
             tools,
             hwnd,
             path,
-            canvas: Canvas::new(300., 300., scale)?,
+            canvas: Canvas::new(300., center_y + 150., scale)?,
             dark: prefs.dark(),
-            wheel: Wheel::new(source),
+            wheel,
             origin,
             pos,
+            center_y,
             scale,
             held,
             prefs,
@@ -183,7 +192,7 @@ impl Overlay {
         }
         let c = &self.canvas;
         c.begin();
-        c.transform(150., 150., 1.);
+        c.transform(150., self.center_y, 1.);
         let dark = self.dark;
         if matches!(self.state, State::Menu) {
             c.input_area(self.wheel.option_area())?;
@@ -242,7 +251,7 @@ impl Overlay {
     fn local(&self, p: POINT) -> (f32, f32) {
         (
             (p.x - self.pos.x) as f32 / self.scale - 150.,
-            (p.y - self.pos.y) as f32 / self.scale - 150.,
+            (p.y - self.pos.y) as f32 / self.scale - self.center_y,
         )
     }
 
@@ -286,6 +295,12 @@ impl Overlay {
             return Ok(true);
         }
         let (x, y) = self.local(point);
+        if self.wheel.select_tab(x, y, Instant::now()) {
+            // Releasing the shortcut on a tab leaves a click-driven menu.
+            self.held = self.held && held(self.prefs);
+            self.last = None;
+            return Ok(true);
+        }
         let Some((target, preset)) = self.wheel.hit(x, y) else {
             return Ok(self.cancel());
         };

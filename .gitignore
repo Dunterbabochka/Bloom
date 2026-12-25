@@ -17,3 +17,7 @@ dist/
 .env
 .env.*
 !.env.example
+
+# Existing local preview builds
+/menu-preview/
+/mode-switch-preview/

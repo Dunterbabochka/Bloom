@@ -10,6 +10,7 @@ use anyhow::Result;
 const WHITE: u32 = 0xffffff;
 const BLUE: [u32; 2] = [0x4985ff, 0x283ae6];
 
+mod compression;
 mod glass;
 mod settings;
 pub use settings::*;
@@ -45,82 +46,94 @@ fn petals(c: &Canvas, wheel: &Wheel, dark: bool) -> Result<()> {
     };
     for (i, f) in wheel.targets.iter().enumerate() {
         let (dx, dy) = direction(i);
-        let on = wheel.active == Some(*f);
-        let expansion = wheel.expansion(i);
-        let tint = if on {
-            0.35 + 0.65 * expansion
-        } else {
-            0.65 * expansion
-        };
-        let d = 63. + 6. * expansion;
-        let (x, y) = (dx * d, dy * d - 8.);
-        c.petal(
-            dx,
-            dy,
-            expansion,
-            [mix(face[0], BLUE[0], tint), mix(face[1], BLUE[1], tint)],
-            mix(edge, WHITE, tint),
-        )?;
-        let fg = mix(icon, WHITE, tint);
-        if f.is_video() {
-            c.line(
-                &[
-                    (x - 5., y - 9.),
-                    (x + 9., y),
-                    (x - 5., y + 9.),
-                    (x - 5., y - 9.),
-                ],
-                2.,
-                fg,
+        let on = wheel.active == Some(i);
+        let side = wheel.video.as_ref().map_or(1., |v| v.face(i));
+        c.fold(dx, dy, side.abs(), || {
+            let expansion = wheel.expansion(i);
+            let tint = if side < 0. {
+                crate::motion::out(expansion)
+            } else if on {
+                0.35 + 0.65 * expansion
+            } else {
+                0.65 * expansion
+            };
+            let shape = wheel.shape(i);
+            let d = shape.distance;
+            let (x, y) = (dx * d, dy * d - 8.);
+            let (blue, rim) = if side < 0. {
+                ([0x247aff, 0x112ee2], 0x71d6ff)
+            } else {
+                (BLUE, WHITE)
+            };
+            c.petal(
+                dx,
+                dy,
+                shape,
+                [mix(face[0], blue[0], tint), mix(face[1], blue[1], tint)],
+                mix(edge, rim, tint),
             )?;
-        } else if !f.is_image() {
-            for (i, h) in [3., 7., 10., 6., 3.].iter().enumerate() {
-                let xx = x - 8. + 4. * i as f32;
-                c.line(&[(xx, y - h), (xx, y + h)], 2., fg)?;
+            let fg = mix(icon, WHITE, tint);
+            let ink = mix(text, WHITE, tint);
+            if side < 0. {
+                return compression::petal(c, wheel, i, (x, y), fg, ink);
             }
-        } else {
-            c.line(
-                &[
-                    (x - 7., y - 10.),
-                    (x + 2., y - 10.),
-                    (x + 8., y - 4.),
-                    (x + 8., y + 9.),
-                    (x - 7., y + 9.),
-                    (x - 7., y - 10.),
-                ],
-                1.7,
-                fg,
-            )?;
-            c.line(
-                &[(x + 2., y - 10.), (x + 2., y - 4.), (x + 8., y - 4.)],
-                1.6,
-                fg,
-            )?;
-            c.line(
-                &[
-                    (x - 4., y + 5.),
-                    (x - 1., y + 1.),
-                    (x + 1., y + 4.),
-                    (x + 3., y + 2.),
-                    (x + 5., y + 5.),
-                    (x - 4., y + 5.),
-                ],
-                1.4,
-                fg,
-            )?;
-            c.panel([x - 4., y - 5., 2.5, 2.5], 1.25, [fg; 2], 0)?;
-        }
-        c.text(
-            [x - 24., y + 10., 48., 18.],
-            f.name(),
-            13.,
-            mix(text, WHITE, tint),
-            true,
-            true,
-        )?;
+            if f.is_video() {
+                c.line(
+                    &[
+                        (x - 5., y - 9.),
+                        (x + 9., y),
+                        (x - 5., y + 9.),
+                        (x - 5., y - 9.),
+                    ],
+                    2.,
+                    fg,
+                )?;
+            } else if !f.is_image() {
+                for (i, h) in [3., 7., 10., 6., 3.].iter().enumerate() {
+                    let xx = x - 8. + 4. * i as f32;
+                    c.line(&[(xx, y - h), (xx, y + h)], 2., fg)?;
+                }
+            } else {
+                c.line(
+                    &[
+                        (x - 7., y - 10.),
+                        (x + 2., y - 10.),
+                        (x + 8., y - 4.),
+                        (x + 8., y + 9.),
+                        (x - 7., y + 9.),
+                        (x - 7., y - 10.),
+                    ],
+                    1.7,
+                    fg,
+                )?;
+                c.line(
+                    &[(x + 2., y - 10.), (x + 2., y - 4.), (x + 8., y - 4.)],
+                    1.6,
+                    fg,
+                )?;
+                c.line(
+                    &[
+                        (x - 4., y + 5.),
+                        (x - 1., y + 1.),
+                        (x + 1., y + 4.),
+                        (x + 3., y + 2.),
+                        (x + 5., y + 5.),
+                        (x - 4., y + 5.),
+                    ],
+                    1.4,
+                    fg,
+                )?;
+                c.panel([x - 4., y - 5., 2.5, 2.5], 1.25, [fg; 2], 0)?;
+            }
+            c.text([x - 24., y + 10., 48., 18.], f.name(), 13., ink, true, true)
+        })?;
+    }
+    if let (Some(video), Some(bar)) = (&wheel.video, wheel.mode_bar()) {
+        c.mode_bar(bar, video.slide(), dark)?;
     }
     if let Some((options, progress)) = wheel.strip() {
-        c.opacity(progress, || {
+        let alpha = options.opacity(progress, wheel.video.is_some());
+        c.opacity(alpha, || {
             for (i, s) in options.labels.iter().enumerate() {
                 let mut b = options.button(i);
                 let d = 8. * (1. - progress);
@@ -146,7 +159,14 @@ fn petals(c: &Canvas, wheel: &Wheel, dark: bool) -> Result<()> {
 }
 
 fn center(c: &Canvas, wheel: &Wheel, thumb: Option<&Thumbnail>) -> Result<()> {
+    if let Some(video) = &wheel.video {
+        return compression::center(c, wheel, video);
+    }
     c.panel([-24., -24., 48., 48.], 24., [0x407eff, 0x7531ab], WHITE)?;
+    source_label(c, wheel, thumb)
+}
+
+fn source_label(c: &Canvas, wheel: &Wheel, thumb: Option<&Thumbnail>) -> Result<()> {
     if let Some(img) = thumb {
         c.thumbnail(img)?;
     } else {
@@ -230,9 +250,9 @@ fn draw_status(c: &Canvas, n: u8, text: &str, dark: bool, progress: f32) -> Resu
 #[test]
 fn video_menus() -> Result<()> {
     let _apt = crate::Apartment::sta()?;
-    let c = Canvas::new(900., 600., 1.)?;
+    let c = Canvas::new(900., 696., 1.)?;
     c.begin();
-    c.panel([0., 0., 900., 600.], 0., [0x173e89, 0x231843], 0)?;
+    c.panel([0., 0., 900., 696.], 0., [0x173e89, 0x231843], 0)?;
     for i in 0..5 {
         let mut menu = Wheel::new(Format::Mp4);
         menu.animate = false;
@@ -246,12 +266,12 @@ fn video_menus() -> Result<()> {
         );
         c.transform(
             150. + (i % 3) as f32 * 300.,
-            150. + (i / 3) as f32 * 300.,
+            198. + (i / 3) as f32 * 348.,
             1.,
         );
         wheel(&c, &menu, i % 2 == 0, None, 1.)?;
     }
-    c.transform(750., 450., 1.);
+    c.transform(750., 546., 1.);
     status(&c, 48, "MP4 → WEBM · ≈2:31", true, 1.)?;
     c.finish()?;
     if let Some(dir) = std::env::var_os("BLOOM_RENDER_DIR") {
@@ -266,9 +286,9 @@ fn video_menus() -> Result<()> {
 #[test]
 fn media_menus() -> Result<()> {
     let _apt = crate::Apartment::sta()?;
-    let c = Canvas::new(600., 300., 1.5)?;
+    let c = Canvas::new(600., 348., 1.5)?;
     c.begin();
-    c.panel([0., 0., 600., 300.], 0., [0x173e89, 0x231843], 0)?;
+    c.panel([0., 0., 600., 348.], 0., [0x173e89, 0x231843], 0)?;
     for (i, format) in [Format::Opus, Format::Webm].into_iter().enumerate() {
         let mut menu = Wheel::new(format);
         menu.animate = false;
@@ -278,7 +298,7 @@ fn media_menus() -> Result<()> {
             menu.hover(-32., -55., now + std::time::Duration::from_millis(350));
             assert!(menu.options);
         }
-        c.transform(150. + i as f32 * 300., 150., 1.);
+        c.transform(150. + i as f32 * 300., 198., 1.);
         wheel(&c, &menu, i == 0, None, 1.)?;
     }
     c.finish()?;

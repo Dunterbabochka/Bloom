@@ -311,6 +311,34 @@ fn native_window_and_conversion() -> Result<()> {
     app.open(input, point, false)?;
     check_seams()?;
     app.close_menu();
+    // The video preview needs only the file size. Clicking a tab must leave
+    // the popup open, and no compression petal may start a media worker.
+    let video = dir.path().join("Просмотр.mp4");
+    fs::write(&video, b"UI preview")?;
+    let files_before = fs::read_dir(dir.path())?.count();
+    app.open(video.clone(), point, false)?;
+    let menu = app.overlay.as_mut().unwrap();
+    let switch = at(50., -126.);
+    std::thread::sleep(Duration::from_millis(185));
+    ensure!(menu.tick(switch)?);
+    ensure!(
+        unsafe { WindowFromPoint(switch) } == popup,
+        "Mode switch is not clickable"
+    );
+    ensure!(menu.select(switch)? && !menu.busy());
+    std::thread::sleep(Duration::from_millis(405));
+    ensure!(menu.tick(at(63., 0.))?);
+    std::thread::sleep(Duration::from_millis(225));
+    ensure!(menu.tick(at(63., 0.))?);
+    let extended = at(138., 0.);
+    ensure!(
+        unsafe { WindowFromPoint(extended) } == popup,
+        "Extended petal is not clickable"
+    );
+    menu.select(extended)?;
+    ensure!(!menu.busy() && fs::read(&video)? == b"UI preview");
+    ensure!(fs::read_dir(dir.path())?.count() == files_before);
+    app.close_menu();
     drop(app);
     unsafe {
         DestroyWindow(popup)?;

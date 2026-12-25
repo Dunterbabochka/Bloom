@@ -49,8 +49,17 @@ pub struct Hover(f32);
 
 impl Hover {
     pub fn advance(&mut self, active: bool, elapsed: Duration, animate: bool) -> bool {
+        self.advance_over(active, elapsed, animate, 120)
+    }
+    pub fn advance_over(
+        &mut self,
+        active: bool,
+        elapsed: Duration,
+        animate: bool,
+        ms: u64,
+    ) -> bool {
         let was = self.0;
-        let step = if animate { fraction(elapsed, 120) } else { 1. };
+        let step = if animate { fraction(elapsed, ms) } else { 1. };
         self.0 = (was + if active { step } else { -step }).clamp(0., 1.);
         self.0 != was
     }

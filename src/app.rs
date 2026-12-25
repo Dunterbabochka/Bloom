@@ -445,7 +445,9 @@ impl App {
         let (x, y) = ((x - CENTER.0) / s, (y - CENTER.1) / s);
         let wheel = &mut self.settings.wheel;
         let changed = wheel.hover(x, y, Instant::now());
-        let needs_timeout = wheel.active.is_some_and(|f| f.options().is_some())
+        let needs_timeout = wheel
+            .active
+            .is_some_and(|i| wheel.targets[i].options().is_some())
             && (!wheel.options || wheel.hit(x, y).is_none());
         let delay = if needs_timeout && !wheel.moving() {
             60

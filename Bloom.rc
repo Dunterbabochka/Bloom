@@ -2,8 +2,8 @@
 1 24 "src/Bloom/app.manifest"
 
 1 VERSIONINFO
-FILEVERSION 0,3,1,0
-PRODUCTVERSION 0,3,1,0
+FILEVERSION 0,3,2,0
+PRODUCTVERSION 0,3,2,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0
 FILEOS 0x40004L
@@ -15,11 +15,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Dunterbabochka\0"
             VALUE "FileDescription", "Bloom\0"
-            VALUE "FileVersion", "0.3.1\0"
+            VALUE "FileVersion", "0.3.2\0"
             VALUE "InternalName", "Bloom\0"
             VALUE "OriginalFilename", "Bloom.exe\0"
             VALUE "ProductName", "Bloom\0"
-            VALUE "ProductVersion", "0.3.1\0"
+            VALUE "ProductVersion", "0.3.2\0"
         END
     END
     BLOCK "VarFileInfo"

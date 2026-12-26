@@ -39,9 +39,9 @@ pub fn wheel(
 
 fn petals(c: &Canvas, wheel: &Wheel, dark: bool) -> Result<()> {
     let (face, edge, text, icon) = if dark {
-        ([0xffffff, 0xdfe7ff], 0xb8d5ff, 0x131936, 0x2142ff)
-    } else {
         ([0x354265, 0x101833], 0x8597bb, WHITE, 0x87ceff)
+    } else {
+        ([0xffffff, 0xdfe7ff], 0xb8d5ff, 0x131936, 0x2142ff)
     };
     for (i, f) in wheel.targets.iter().enumerate() {
         let (dx, dy) = direction(i);
@@ -179,9 +179,9 @@ pub fn status(c: &Canvas, n: u8, text: &str, dark: bool, progress: f32) -> Resul
 
 fn draw_status(c: &Canvas, n: u8, text: &str, dark: bool, progress: f32) -> Result<()> {
     let (face, ink, green) = if dark {
-        ([0xf2f6ff; 2], 0x12204a, 0x007552)
-    } else {
         ([0x1a2346; 2], WHITE, 0x52ebb2)
+    } else {
+        ([0xf2f6ff; 2], 0x12204a, 0x007552)
     };
     c.panel([-24., -24., 48., 48.], 24., face, 0x9babd6)?;
     if n == 100 {
@@ -365,7 +365,12 @@ fn renders() -> Result<()> {
         assert_eq!(alpha(0, 0), 0);
         assert_eq!(alpha(450, 200), 255);
         assert_eq!(alpha(200, 40), 255);
-        assert_eq!(alpha(CENTER.0 as usize, CENTER.1 as usize), 255);
+        let (cx, cy) = (CENTER.0 as usize, CENTER.1 as usize);
+        assert_eq!(alpha(cx, cy), 255);
+        // Sample the right petal and the status circle away from icons and text.
+        let width = c.width as usize;
+        let is_light = |pixels: &[u8], x: usize, y: usize| pixels[(y * width + x) * 4 + 1] > 128;
+        assert_eq!(is_light(&bytes, cx + 88, cy), theme == Theme::Light);
         let save = |c: &Canvas, suffix: &str| -> Result<()> {
             if let Some(dir) = std::env::var_os("BLOOM_RENDER_DIR") {
                 let file = std::fs::File::create(
@@ -388,6 +393,10 @@ fn renders() -> Result<()> {
         for demo in 1..=2 {
             settings.demo = demo;
             frame = settings.render(1., Some(frame))?;
+            assert_eq!(
+                is_light(&frame.canvas.pixels()?, cx, cy - 15),
+                theme == Theme::Light
+            );
         }
         settings.translucent = false;
         settings.demo = 0;

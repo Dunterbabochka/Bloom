@@ -150,13 +150,15 @@ impl Overlay {
                 }
             });
         }
+        let mut wheel = Wheel::new(source);
+        wheel.animate &= !prefs.effects.lite();
         let mut menu = Self {
             tools,
             hwnd,
             path,
             canvas: Canvas::new(300., 300., scale)?,
             dark: prefs.dark(),
-            wheel: Wheel::new(source),
+            wheel,
             origin,
             pos,
             scale,

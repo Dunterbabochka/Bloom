@@ -89,6 +89,16 @@ pub struct SettingsFrame {
 }
 
 impl Settings {
+    fn preview_wheel(prefs: Prefs) -> Wheel {
+        let mut wheel = Wheel::new(Format::Jpg);
+        wheel.animate &= !prefs.effects.lite();
+        wheel
+    }
+
+    pub fn reset_wheel(&mut self) {
+        self.wheel = Self::preview_wheel(self.prefs);
+    }
+
     pub fn new(prefs: Prefs) -> Self {
         Self {
             prefs,
@@ -96,7 +106,7 @@ impl Settings {
             recording: false,
             demo: 0,
             demo_progress: 1.,
-            wheel: Wheel::new(Format::Jpg),
+            wheel: Self::preview_wheel(prefs),
             translucent: false,
         }
     }
@@ -178,11 +188,11 @@ impl Settings {
         c.panel(
             [TRACK[0], TRACK[1], knob - TRACK[0], 6.],
             3.,
-            [0x718bff, 0x354fff],
+            [0x638fee, 0x3e63d6],
             0,
         )?;
         let thumb = [knob - THUMB, y - THUMB, THUMB * 2., THUMB * 2.];
-        c.panel(thumb, THUMB, [0x7b9dff, 0x203df4], 0x7f9bff)?;
+        c.panel(thumb, THUMB, [0x7197f1, 0x365bca], 0x81a3fa)?;
         c.glow(thumb, THUMB, [knob - 5., y - 9., 12., 8.], WHITE, 0.68)?;
         c.panel([knob - 5.5, y - 5.5, 11., 11.], 5.5, [WHITE, 0xd4e1ff], 0)?;
         c.text(RESET, &format!("{}%  ↺", p.scale), 14.5, ink, true, false)?;
@@ -260,7 +270,28 @@ impl Settings {
             false,
         )?;
 
-        c.transform(CENTER.0, CENTER.1, s);
+        self.preview(c, dark)
+    }
+
+    // Include the option strip above the flower and the shadow below it.
+    // Even at 150% this region ends before the three preview tabs.
+    pub fn preview_area(&self) -> Box2 {
+        let s = self.prefs.scale as f32 / 100.;
+        [CENTER.0 - 145. * s, CENTER.1 - 153. * s, 290. * s, 279. * s]
+    }
+
+    pub fn render_preview(&self, frame: &SettingsFrame) -> Result<Box2> {
+        let area = self.preview_area();
+        let c = &frame.canvas;
+        c.repaint(area, || {
+            c.blit(&frame.background, 1., 0., 1.);
+            self.preview(c, frame.dark)
+        })?;
+        Ok(area)
+    }
+
+    fn preview(&self, c: &Canvas, dark: bool) -> Result<()> {
+        c.transform(CENTER.0, CENTER.1, self.prefs.scale as f32 / 100.);
         let t = self.demo_progress;
         match self.demo {
             0 => {
@@ -277,6 +308,41 @@ impl Settings {
             _ => status(c, 100, "Фото.png", dark, t),
         }
     }
+}
+
+#[test]
+fn preview_patch_matches_full_redraw() -> Result<()> {
+    let _apt = crate::Apartment::sta()?;
+    for (dpi, scale, translucent) in [(1., 75, false), (1.25, 100, true), (1.5, 150, true)] {
+        let mut s = Settings::new(Prefs {
+            scale,
+            theme: Theme::Light,
+            ..Default::default()
+        });
+        s.translucent = translucent;
+        s.wheel.animate = false;
+        let mut frame = s.render(dpi, None)?;
+        let now = std::time::Instant::now();
+        for (x, y, ms) in [(32., -55., 0), (32., -55., 400), (0., 0., 800)] {
+            s.wheel
+                .hover(x, y, now + std::time::Duration::from_millis(ms));
+            s.render_preview(&frame)?;
+            let patch = frame.canvas.pixels()?;
+            frame = s.render(dpi, Some(frame))?;
+            let full = frame.canvas.pixels()?;
+            if let Some(i) = patch.iter().zip(full.iter()).position(|(a, b)| a != b) {
+                let width = frame.canvas.width as usize;
+                panic!(
+                    "dpi={dpi} scale={scale} ms={ms} at {},{} got {} wanted {}",
+                    i / 4 % width,
+                    i / 4 / width,
+                    patch[i],
+                    full[i]
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn colors(dark: bool) -> (u32, u32) {
@@ -296,44 +362,17 @@ fn background(c: &Canvas, dark: bool, translucent: bool) -> Result<()> {
     }
     glass::preview(c, dark)?;
     header(c, ink, dark)?;
-    for (x, y, symbol, title) in [
-        (46., 106., "▣", "Тема оформления"),
-        (46., 227., "⤢", "Масштаб меню"),
-        (46., 346., "⇄", "После конвертации"),
-        (46., 502., "⊞", "Запускать вместе с Windows"),
-        (481., 106., "◉", "Предпросмотр"),
+    for (x, y, title) in [
+        (46., 106., "Тема оформления"),
+        (46., 227., "Масштаб меню"),
+        (46., 346., "После конвертации"),
+        (46., 502., "Запускать вместе с Windows"),
+        (46., KEY_CENTER, "Вызов меню"),
+        (481., 106., "Предпросмотр"),
     ] {
-        c.text([x - 15., y - 17., 30., 34.], symbol, 22., hint, true, false)?;
         c.text([x + 24., y - 15., 302., 30.], title, 17., ink, false, false)?;
     }
-    // The font's keyboard glyph has a low baseline and varies by Windows version.
-    // Use the row centre for the icon, caption, button and its hit rectangle.
-    let keyboard = [35., KEY_CENTER - 7., 22., 14.];
-    c.shade(
-        keyboard,
-        3.,
-        keyboard,
-        [(0., hint, 1.), (1., hint, 1.)],
-        1.4,
-    )?;
-    for y in [KEY_CENTER - 3., KEY_CENTER] {
-        for x in [39., 42.5, 46., 49.5, 53.] {
-            c.line(&[(x - 0.9, y), (x + 0.9, y)], 1.45, hint)?;
-        }
-    }
-    c.line(
-        &[(41., KEY_CENTER + 3.5), (51., KEY_CENTER + 3.5)],
-        1.5,
-        hint,
-    )?;
-    c.text(
-        [70., KEY_CENTER - 15., 210., 30.],
-        "Вызов меню",
-        17.,
-        ink,
-        false,
-        false,
-    )?;
+    icons(c, if dark { 0xb9dbff } else { 0x305cb9 })?;
     for b in [THEME, SAVE, DEMO, KEY, RESET] {
         glass::button(c, b, 14., dark)?;
     }
@@ -351,13 +390,70 @@ fn background(c: &Canvas, dark: bool, translucent: bool) -> Result<()> {
     c.text([389., 276., 46., 28.], "150%", 14., hint, true, false)?;
     let tray = [658., 619., 281., 36.];
     glass::button(c, tray, 18., dark)?;
+    c.line(&[(673., 639.), (678., 634.), (683., 639.)], 1.6, ink)?;
     c.text(
-        tray,
-        "▣    При закрытии Bloom остаётся в трее",
+        [688., 619., 243., 36.],
+        "При закрытии Bloom остаётся в трее",
         13.5,
         ink,
         true,
         false,
+    )
+}
+
+// Vector outlines keep the symbols aligned even when Windows substitutes
+// a different font for the system glyphs.
+fn icons(c: &Canvas, color: u32) -> Result<()> {
+    let outline = |b, r| c.shade(b, r, b, [(0., color, 1.), (1., color, 1.)], 1.6);
+    let line = |(x, y), points: &[(f32, f32)]| {
+        c.transform(x, y, 1.);
+        let result = c.line(points, 1.65, color);
+        c.transform(0., 0., 1.);
+        result
+    };
+    outline([41.5, 101.5, 9., 9.], 4.5)?;
+    for i in 0..8 {
+        let (y, x) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+        line((46., 106.), &[(7. * x, 7. * y), (10. * x, 10. * y)])?;
+    }
+    for d in [1., -1.] {
+        line((46., 227.), &[(d, -d), (7. * d, -7. * d)])?;
+        line(
+            (46., 227.),
+            &[(d, -7. * d), (7. * d, -7. * d), (7. * d, -d)],
+        )?;
+        line((46., 346.), &[(-8. * d, -4. * d), (8. * d, -4. * d)])?;
+        line(
+            (46., 346.),
+            &[(4. * d, -8. * d), (8. * d, -4. * d), (4. * d, 0.)],
+        )?;
+        for side in [1., -1.] {
+            c.panel([42. + 5. * d, 498. + 5. * side, 8., 8.], 1.3, [color; 2], 0)?;
+        }
+        line(
+            (481., 106.),
+            &[
+                (-10., 0.),
+                (-7., 3.5 * d),
+                (-4., 5.5 * d),
+                (0., 6.3 * d),
+                (4., 5.5 * d),
+                (7., 3.5 * d),
+                (10., 0.),
+            ],
+        )?;
+    }
+    outline([478., 103., 6., 6.], 3.)?;
+    outline([35.5, KEY_CENTER - 7., 21., 14.], 3.)?;
+    for y in [KEY_CENTER - 3., KEY_CENTER] {
+        for x in [39., 42.5, 46., 49.5, 53.] {
+            c.line(&[(x - 0.9, y), (x + 0.9, y)], 1.45, color)?;
+        }
+    }
+    c.line(
+        &[(41., KEY_CENTER + 3.5), (51., KEY_CENTER + 3.5)],
+        1.5,
+        color,
     )
 }
 

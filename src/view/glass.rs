@@ -1,5 +1,5 @@
-//! Materials for the settings window. Everything except the moving controls
-//! is rendered once per theme and DPI, using device-independent coordinates.
+//! The scene, rims and shadows are baked into the settings bitmap once
+//! per theme, transparency mode and DPI. Only controls change on interaction.
 use super::{Box2, Canvas, Result, HEIGHT, WHITE, WIDTH, WINDOW_RADIUS};
 
 fn inset([x, y, w, h]: Box2, d: f32) -> Box2 {
@@ -11,188 +11,155 @@ fn vertical([x, y, _, h]: Box2) -> Box2 {
 
 pub fn window(c: &Canvas, dark: bool, translucent: bool) -> Result<()> {
     let b = [1., 1., WIDTH - 2., HEIGHT - 2.];
-    let r = WINDOW_RADIUS;
-    let alpha = if translucent { 0.54 } else { 1. };
+    let alpha = match (translucent, dark) {
+        (false, _) => 1.,
+        (true, false) => 0.53,
+        (true, true) => 0.59,
+    };
     let [top, mid, bottom] = if dark {
-        [0x19173d, 0x1b154c, 0x33155d]
+        [0x111e39, 0x141933, 0x1d1b3c]
     } else {
-        [0xe3e9ff, 0xd4e0ff, 0xe7d9ff]
+        [0xdeeefe, 0xd7e3fb, 0xe9e5ff]
     };
     c.shade(
         b,
-        r,
+        WINDOW_RADIUS,
         vertical(b),
         [(0., top, alpha), (0.5, mid, alpha), (1., bottom, alpha)],
         0.,
     )?;
 
-    // Large, overlapping pools of colour keep the glass legible even when
-    // the desktop behind it is white or Windows transparency is disabled.
-    let strength = if dark { 1. } else { 0.35 } * if translucent { 0.45 } else { 1. };
+    // Keep the same pools of colour on a flat desktop and in light mode.
+    let strength = if dark { 1. } else { 0.73 } * if translucent { 0.55 } else { 1. };
     for (area, color, a) in [
-        ([486., 212., 435., 505.], 0x273297, 0.39),
-        ([148., 524., 390., 360.], 0x4c157e, 0.34),
-        ([8., 79., 195., 240.], 0x7343c7, 0.48),
-        ([-16., 398., 125., 530.], 0x7031b8, 0.62),
-        ([984., 390., 346., 650.], 0x842050, 0.49),
-        ([997., 679., 218., 234.], 0xdf443e, 0.68),
-        ([571., 705., 463., 124.], 0xc52ba6, 0.55),
-        ([153., 693., 392., 104.], 0x8946e4, 0.38),
+        ([105., 75., 386., 327.], 0x54d8fa, 0.36),
+        ([511., 235., 368., 435.], 0x4672f4, 0.31),
+        ([907., 48., 298., 238.], 0x7ccaff, 0.28),
+        ([25., 583., 444., 405.], 0x8770f6, 0.41),
+        ([421., 700., 315., 202.], 0x5daaff, 0.34),
+        ([925., 669., 475., 415.], 0xff80ae, 0.38),
+        ([963., 644., 150., 165.], 0xffbe88, 0.38),
     ] {
-        c.glow(b, r, area, color, a * strength)?;
+        c.glow(b, WINDOW_RADIUS, area, color, a * strength)?;
     }
+    rim(c, b, WINDOW_RADIUS, dark)
+}
 
-    // Narrow, directional reflections. Keep the violet light inside the rim.
-    let axis = [0., 0., WIDTH, HEIGHT];
-    for (d, width, opacity) in [
-        (5., 10., 0.028),
-        (3.5, 7., 0.04),
-        (2., 4., 0.08),
-        (1.1, 2.2, 0.22),
-        (0., 1.45, 1.),
-    ] {
-        c.shade(
-            inset(b, d),
-            r - d,
-            axis,
-            [
-                (0., WHITE, opacity),
-                (0.12, 0xc0adff, opacity * 0.72),
-                (0.31, 0xb0aaff, opacity * 0.52),
-                (0.51, 0xacebff, opacity * 0.68),
-                (0.74, 0xffb7e5, opacity * 0.58),
-                (0.94, 0xff977e, opacity * 0.81),
-                (1., 0xfff7ce, opacity),
-            ],
-            width,
-        )?;
-    }
-    for (x, y, color) in [(10., 9., 0xe9dcff), (946., 667., 0xffc898)] {
-        c.glow(b, r, [x, y, 39., 22.], color, 0.36)?;
-        c.glow(b, r, [x, y, 17., 10.], WHITE, 0.66)?;
-    }
+// Approximate refraction with a narrow shadow and an opposing band of
+// colour just inside the white specular edge. Never read desktop pixels.
+fn rim(c: &Canvas, b: Box2, r: f32, dark: bool) -> Result<()> {
+    let [x, y, w, h] = b;
+    let axis = [x, y, w * 0.34, h];
+    let contrast = if dark { 0.58 } else { 1. };
+    c.shade(
+        inset(b, 2.4),
+        r - 2.4,
+        axis,
+        [
+            (0., 0x203878, 0.11),
+            (0.38, 0x2a4593, 0.035),
+            (0.74, 0x71a1fd, 0.05),
+            (1., 0xe1fcff, 0.16 * contrast),
+        ],
+        3.8,
+    )?;
+    c.shade(
+        inset(b, 1.15),
+        r - 1.15,
+        [x, y + h, w, -h],
+        [
+            (0., 0xb793ff, 0.38 * contrast),
+            (0.21, 0x98caff, 0.04),
+            (0.72, 0x84e7ff, 0.07),
+            (1., 0xadf6ff, 0.44 * contrast),
+        ],
+        1.35,
+    )?;
     c.shade(
         b,
         r,
-        [0., HEIGHT, WIDTH, -HEIGHT],
+        axis,
         [
-            (0., 0xffdbff, 0.88),
-            (0.14, 0xb997ff, 0.),
-            (0.8, WHITE, 0.),
-            (1., WHITE, 0.9),
+            (0., WHITE, 0.96 * contrast),
+            (0.3, WHITE, 0.56 * contrast),
+            (0.58, 0xe9f9ff, 0.20),
+            (0.87, 0x90a7e4, 0.23),
+            (1., WHITE, 0.8 * contrast),
         ],
-        1.45,
+        1.25,
     )?;
+    for (cx, cy) in [(x + r * 0.42, y + 2.), (x + w - r * 0.42, y + h - 2.)] {
+        c.glow(b, r, [cx, cy, 52., 9.], WHITE, 0.38 * contrast)?;
+    }
     Ok(())
 }
 
 pub fn card(c: &Canvas, b: Box2, r: f32, dark: bool) -> Result<()> {
     let [x, y, w, h] = b;
-    let (tint, alpha) = if dark {
-        (0x161436, 0.33)
+    // The title bar is flush with the window. Only the inset cards float.
+    if w < WIDTH * 0.75 {
+        for (d, a) in [(3., 0.035), (1.5, 0.075), (0.6, 0.11)] {
+            c.shade(
+                inset(b, -d),
+                r + d,
+                vertical(b),
+                [(0., 0x0e255c, 0.), (1., 0x0e255c, a)],
+                d * 2.,
+            )?;
+        }
+    }
+    let surface = if dark {
+        [
+            (0., 0x809edb, 0.26),
+            (0.4, 0x21345a, 0.41),
+            (1., 0x141c3d, 0.49),
+        ]
     } else {
-        (WHITE, 0.48)
+        [(0., WHITE, 0.63), (0.4, WHITE, 0.42), (1., 0xf3faff, 0.52)]
     };
-    // Top surface catches light. The lower edge is slightly heavier.
+    c.shade(b, r, [x, y, w * 0.32, h], surface, 0.)?;
+    c.glow(b, r, [x + 12., y, w * 0.55, h], 0xe2fcff, 0.085)?;
+    rim(c, b, r, dark)
+}
+
+pub fn preview(c: &Canvas, dark: bool) -> Result<()> {
+    let b = [457., 133., 481., 470.];
+    let r = 18.;
+    let [top, mid, bottom] = if dark {
+        [0x12356b, 0x292d78, 0x783c6a]
+    } else {
+        [0x8ddcfe, 0xa39efd, 0xffbac6]
+    };
+    c.shade(
+        b,
+        r,
+        b,
+        [(0., top, 0.46), (0.5, mid, 0.24), (1., bottom, 0.43)],
+        0.,
+    )?;
+    c.glow(b, r, [509., 475., 275., 220.], 0x63c7fa, 0.23)?;
+    c.glow(b, r, [906., 273., 186., 279.], 0xb586fb, 0.21)?;
+    c.glow(b, r, [759., 583., 269., 166.], 0xf192b1, 0.16)?;
     c.shade(
         b,
         r,
         vertical(b),
-        [
-            (
-                0.,
-                if dark { 0x594e87 } else { WHITE },
-                if dark { 0.22 } else { 0.68 },
-            ),
-            (0.25, tint, alpha * 0.82),
-            (1., tint, alpha),
-        ],
-        0.,
-    )?;
-    c.glow(b, r, [x, y, w * 0.28, h * 1.1], 0xd2c3ff, 0.075)?;
-    c.shade(
-        b,
-        r,
-        [x, y, w, 0.],
-        [
-            (0., 0xb18dff, 0.11),
-            (0.06, 0x848eff, 0.),
-            (0.94, WHITE, 0.),
-            (1., 0xc6bdff, 0.035),
-        ],
-        0.,
-    )?;
-    c.shade(
-        b,
-        r,
-        [x, y, w * 0.19, h],
-        [
-            (0., WHITE, 0.43),
-            (0.45, 0xc7d6ff, 0.10),
-            (0.85, if dark { 0xa993e5 } else { 0x7e8dcc }, 0.12),
-            (1., WHITE, 0.22),
-        ],
-        0.9,
-    )
-}
-
-pub fn preview(c: &Canvas, dark: bool) -> Result<()> {
-    let b = [456., 133., 483., 471.];
-    let r = 19.;
-    if dark {
-        c.shade(
-            b,
-            r,
-            b,
-            [
-                (0., 0x192870, 0.44),
-                (0.52, 0x252367, 0.21),
-                (1., 0x571b55, 0.26),
-            ],
-            0.,
-        )?;
-        c.glow(b, r, [502., 146., 331., 264.], 0x293d9a, 0.16)?;
-        c.glow(b, r, [687., 623., 358., 251.], 0x812dba, 0.14)?;
-        c.glow(b, r, [954., 546., 215., 292.], 0xb44a70, 0.1)?;
-    } else {
-        c.shade(
-            b,
-            r,
-            b,
-            [
-                (0., 0x88baff, 0.44),
-                (0.55, 0xc2cbff, 0.4),
-                (1., 0xffc1de, 0.42),
-            ],
-            0.,
-        )?;
-    }
-    c.shade(
-        b,
-        r,
-        [0., 133., 0., 23.],
-        [(0., WHITE, 0.06), (1., WHITE, 0.)],
-        0.,
+        [(0., 0x435786, 0.14), (1., WHITE, 0.26)],
+        1.,
     )
 }
 
 pub fn button(c: &Canvas, b: Box2, r: f32, dark: bool) -> Result<()> {
-    let [x, y, w, _] = b;
-    let (tint, bottom, edge, a) = if dark {
-        (0x9489ed, 0x161539, 0xc5c4ff, 0.17)
+    let (top, bottom, edge, a) = if dark {
+        (0xa5c7ff, 0x1b2b4d, 0xc3deff, 0.16)
     } else {
-        (WHITE, 0xbcc9ef, 0x7584b8, 0.53)
+        (WHITE, 0xafc6ef, 0x536e9c, 0.42)
     };
     c.shade(
         b,
         r,
-        [x, y, w, 0.],
-        [
-            (0., 0xb8baff, 0.13),
-            (0.1, 0x848eff, 0.),
-            (0.84, WHITE, 0.),
-            (1., 0xb8baff, 0.1),
-        ],
+        vertical(b),
+        [(0., top, a), (1., bottom, a * 0.69)],
         0.,
     )?;
     c.shade(
@@ -200,22 +167,9 @@ pub fn button(c: &Canvas, b: Box2, r: f32, dark: bool) -> Result<()> {
         r,
         vertical(b),
         [
-            (0., tint, a * 1.15),
-            (0.44, bottom, a),
-            (0.79, bottom, a),
-            (1., tint, a * 0.9),
-        ],
-        0.,
-    )?;
-    c.shade(
-        b,
-        r,
-        vertical(b),
-        [
-            (0., WHITE, 0.37),
-            (0.3, edge, 0.17),
-            (0.77, edge, 0.12),
-            (1., edge, 0.33),
+            (0., WHITE, if dark { 0.3 } else { 0.83 }),
+            (0.49, edge, 0.12),
+            (1., edge, 0.24),
         ],
         1.,
     )
@@ -223,46 +177,41 @@ pub fn button(c: &Canvas, b: Box2, r: f32, dark: bool) -> Result<()> {
 
 pub fn active(c: &Canvas, b: Box2, r: f32) -> Result<()> {
     let [x, y, w, h] = b;
-    for (d, a) in [(4., 0.014), (3., 0.028), (2., 0.05), (1., 0.095)] {
-        c.shade(
-            inset(b, -d),
-            r + d,
-            vertical(b),
-            [(0., 0x7681ff, 0.), (1., 0x4768ff, a)],
-            d * 2.,
-        )?;
-    }
+    c.shade(
+        inset(b, -1.5),
+        r + 1.5,
+        vertical(b),
+        [(0., 0x4561c6, 0.02), (1., 0x25439c, 0.16)],
+        3.,
+    )?;
     c.shade(
         b,
         r,
-        vertical(b),
+        [x, y, w * 0.48, h],
         [
-            (0., 0x7288fb, 1.),
-            (0.16, 0x4156d4, 1.),
-            (0.49, 0x2d3cb5, 1.),
-            (0.75, 0x2838b3, 1.),
-            (0.94, 0x3852ed, 1.),
-            (1., 0x6985ff, 1.),
+            (0., 0x4975df, 0.98),
+            (0.5, 0x3562cf, 0.98),
+            (1., 0x4c55c6, 0.98),
         ],
         0.,
     )?;
-    c.glow(b, r, [x + 7., y + 1., w * 0.36, h * 0.32], WHITE, 0.58)?;
+    c.glow(b, r, [x + 7., y + 1., w * 0.49, h * 0.29], WHITE, 0.31)?;
     c.glow(
         b,
         r,
-        [x + w - 6., y + h, w * 0.47, h * 0.29],
+        [x + w - 6., y + h, w * 0.45, h * 0.29],
         0x8cddff,
-        0.48,
+        0.36,
     )?;
     c.shade(
         b,
         r,
         b,
         [
-            (0., WHITE, 0.9),
-            (0.4, 0xa7bfff, 0.26),
-            (0.86, 0x799aff, 0.41),
-            (1., 0xb2eaff, 0.93),
+            (0., WHITE, 0.86),
+            (0.4, 0xa7bfff, 0.21),
+            (0.84, 0x799aff, 0.28),
+            (1., 0xb2eaff, 0.83),
         ],
         1.,
     )

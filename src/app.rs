@@ -1,7 +1,7 @@
 use crate::{
     canvas::inside,
     overlay::{self, Overlay},
-    prefs::{self, Prefs, Theme},
+    prefs::{self, Effects, Prefs, Theme},
     shell,
     view::*,
     Apartment,
@@ -162,13 +162,37 @@ impl Tray {
         );
         Ok(Self(data))
     }
-    fn menu(&self) -> Result<i32> {
+    fn menu(&self, effects: Effects) -> Result<i32> {
         unsafe {
             let hwnd = self.0.hWnd;
             let menu = CreatePopupMenu()?;
             let result = (|| -> Result<i32> {
                 AppendMenuW(menu, MF_STRING, 1, w!("Настройки"))?;
                 AppendMenuW(menu, MF_STRING, 2, w!("Выбрать файл…"))?;
+                let modes = CreatePopupMenu()?;
+                if let Err(e) = AppendMenuW(menu, MF_POPUP, modes.0 as usize, w!("Эффекты"))
+                {
+                    let _ = DestroyMenu(modes);
+                    return Err(e.into());
+                }
+                // DestroyMenu on the parent now owns the submenu as well.
+                let auto = if Effects::Auto.lite() {
+                    w!("Авто (лёгкие)")
+                } else {
+                    w!("Авто (полные)")
+                };
+                for (id, mode, label) in [
+                    (5, Effects::Auto, auto),
+                    (6, Effects::Full, w!("Полные")),
+                    (7, Effects::Lite, w!("Лёгкие")),
+                ] {
+                    let check = if mode == effects {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    };
+                    AppendMenuW(modes, MF_STRING | check, id, label)?;
+                }
                 AppendMenuW(menu, MF_STRING, 4, w!("Открыть папку логов"))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
                 AppendMenuW(menu, MF_STRING, 3, w!("Выход"))?;
@@ -280,7 +304,9 @@ impl App {
         self.scale = scale;
         let layout_changed = reuse.is_none();
         if layout_changed {
-            self.settings.translucent = self.backdrop.prepare(self.hwnd, scale);
+            self.settings.translucent =
+                self.backdrop
+                    .prepare(self.hwnd, scale, self.settings.prefs.effects.lite());
         }
         let frame = self.settings.render(scale, reuse)?;
         let (dx, dy) = (
@@ -418,6 +444,14 @@ impl App {
         }
         Ok(())
     }
+    fn draw_preview(&mut self) -> Result<()> {
+        let Some(frame) = &self.settings_canvas else {
+            return self.draw();
+        };
+        let area = self.settings.render_preview(frame)?;
+        let (hwnd, pos) = self.backdrop.foreground(self.hwnd, self.position());
+        frame.canvas.present_patch(hwnd, pos, area)
+    }
     fn preview(&mut self) -> Result<()> {
         if self.slide.is_some() {
             return Ok(());
@@ -434,7 +468,7 @@ impl App {
                 self.demo_start = None;
                 self.timer(PREVIEW, 0);
             }
-            return self.draw();
+            return self.draw_preview();
         }
         if self.settings.demo != 0 {
             self.timer(PREVIEW, 0);
@@ -454,7 +488,7 @@ impl App {
         };
         self.timer(PREVIEW, delay);
         if changed {
-            self.draw()?;
+            self.draw_preview()?;
         }
         Ok(())
     }
@@ -474,6 +508,7 @@ impl App {
             return self.pick();
         }
         if hit(HEADER) {
+            self.backdrop.pointer(self.hwnd, None);
             unsafe {
                 SendMessageW(
                     self.hwnd,
@@ -491,7 +526,7 @@ impl App {
         } else if hit(DEMO) {
             self.settings.demo = segment_at(DEMO, x, 3);
             log_event!("SETTINGS preview={}", self.settings.demo);
-            self.settings.wheel = crate::wheel::Wheel::new(crate::convert::Format::Jpg);
+            self.settings.reset_wheel();
             if self.settings.wheel.animate {
                 self.demo_start = Some(Instant::now());
                 self.settings.demo_progress = 0.;
@@ -613,20 +648,11 @@ impl App {
             RESTORE_TRAY if hwnd == self.hwnd => unsafe {
                 let _ = Shell_NotifyIconW(NIM_ADD, &self.tray.0);
             },
-            REFRESH
-                if hwnd == self.hwnd
-                    && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } =>
-            {
-                self.settings.wheel.animate = crate::motion::enabled();
-                if self.slide.is_none() {
-                    self.settings_canvas = None;
-                    self.draw()?;
-                }
-            }
+            REFRESH if hwnd == self.hwnd => self.refresh_settings()?,
             TRAY_CLICK => {
                 let command = match msg.lParam.0 as u32 {
                     WM_LBUTTONUP => 1,
-                    WM_RBUTTONUP => self.tray.menu()?,
+                    WM_RBUTTONUP => self.tray.menu(self.settings.prefs.effects)?,
                     _ => 0,
                 };
                 if command != 0 {
@@ -638,6 +664,19 @@ impl App {
                     3 if self.busy() => warn("Дождитесь завершения конвертации."),
                     3 => unsafe { PostQuitMessage(0) },
                     4 => crate::logging::open_folder()?,
+                    5..=7 => {
+                        let effects =
+                            [Effects::Auto, Effects::Full, Effects::Lite][(command - 5) as usize];
+                        if effects != self.settings.prefs.effects {
+                            let prefs = Prefs {
+                                effects,
+                                ..self.settings.prefs
+                            };
+                            prefs.save()?;
+                            self.settings.prefs = prefs;
+                            self.refresh_settings()?;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -675,18 +714,22 @@ impl App {
             }
             WM_MOUSELEAVE if hwnd == self.hwnd => self.backdrop.pointer(hwnd, None),
             WM_MOUSEMOVE if hwnd == self.hwnd => {
-                self.backdrop.pointer(
-                    hwnd,
-                    Some(POINT {
-                        x: msg.lParam.0 as i16 as i32,
-                        y: (msg.lParam.0 >> 16) as i16 as i32,
-                    }),
-                );
+                let point = POINT {
+                    x: msg.lParam.0 as i16 as i32,
+                    y: (msg.lParam.0 >> 16) as i16 as i32,
+                };
+                self.backdrop.pointer(hwnd, Some(point));
                 if self.dragging {
                     self.slider(self.local().0)?;
                 } else if self.settings.demo == 0
                     && self.demo_start.is_none()
                     && !self.settings.wheel.moving()
+                    && (self.settings.wheel.active.is_some()
+                        || inside(
+                            self.settings.preview_area(),
+                            point.x as f32 / self.scale,
+                            point.y as f32 / self.scale,
+                        ))
                 {
                     self.preview()?;
                 }

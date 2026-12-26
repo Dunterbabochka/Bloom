@@ -3,7 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::{env, fs, io::Write, path::PathBuf};
 use windows::{
     core::{w, HSTRING, PCWSTR},
-    Win32::System::Registry::*,
+    Win32::{
+        System::{
+            Registry::*,
+            SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+        },
+        UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION},
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,10 +20,46 @@ pub enum Theme {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Effects {
+    Auto,
+    Full,
+    Lite,
+}
+
+impl Effects {
+    pub fn lite(self) -> bool {
+        static LOW_SPEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        match self {
+            Self::Full => false,
+            Self::Lite => true,
+            Self::Auto => {
+                (unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 })
+                    || *LOW_SPEC.get_or_init(|| {
+                        let mut memory = MEMORYSTATUSEX {
+                            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+                            ..Default::default()
+                        };
+                        let ram = unsafe { GlobalMemoryStatusEx(&mut memory) }
+                            .ok()
+                            .map(|_| memory.ullTotalPhys);
+                        let threads = std::thread::available_parallelism().ok().map(|n| n.get());
+                        low_spec(threads, ram)
+                    })
+            }
+        }
+    }
+}
+
+fn low_spec(threads: Option<usize>, ram: Option<u64>) -> bool {
+    threads.is_some_and(|n| n <= 2) || ram.is_some_and(|bytes| bytes <= 4 * 1024 * 1024 * 1024)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Prefs {
     pub scale: i32,
     pub theme: Theme,
+    pub effects: Effects,
     pub replace_original: bool,
     pub hotkey: char,
     pub use_control: bool,
@@ -27,6 +69,7 @@ impl Default for Prefs {
         Self {
             scale: 100,
             theme: Theme::System,
+            effects: Effects::Auto,
             replace_original: false,
             hotkey: 'Q',
             use_control: false,
@@ -144,6 +187,19 @@ pub fn set_startup(on: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn effect_modes() {
+    assert!(low_spec(Some(2), Some(16 << 30)));
+    assert!(low_spec(Some(8), Some(4 << 30)));
+    assert!(!low_spec(Some(4), Some(8 << 30)));
+    assert!(!low_spec(None, None));
+    assert!(Effects::Lite.lite());
+    assert!(!Effects::Full.lite());
+    let p = Prefs::read(br#"{"Effects":"Lite"}"#).unwrap();
+    assert_eq!(p.effects, Effects::Lite);
+    assert_eq!(Prefs::read(&serde_json::to_vec(&p).unwrap()).unwrap(), p);
 }
 
 #[test]

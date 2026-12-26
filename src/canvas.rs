@@ -61,6 +61,7 @@ thread_local! {
 pub struct Canvas {
     pub width: u32,
     pub height: u32,
+    scale: f32,
     surface: IWICBitmap,
     output: WindowBuffer,
     factory: ID2D1Factory,
@@ -94,6 +95,7 @@ impl Canvas {
             Ok(Self {
                 width,
                 height,
+                scale,
                 surface,
                 output: WindowBuffer::new(width, height)?,
                 factory,
@@ -115,6 +117,21 @@ impl Canvas {
             self.rt.EndDraw(None, None)?;
         }
         Ok(())
+    }
+    // Clear only the animated patch, including its previous alpha. Drawing
+    // a translucent bitmap repeatedly over the last frame would leave trails.
+    pub fn repaint(&self, area: Box2, paint: impl FnOnce() -> Result<()>) -> Result<()> {
+        unsafe {
+            self.rt.BeginDraw();
+            self.transform(0., 0., 1.);
+            self.rt
+                .PushAxisAlignedClip(&rect(area), D2D1_ANTIALIAS_MODE_ALIASED);
+            self.rt.Clear(None);
+            let result = paint();
+            self.rt.PopAxisAlignedClip();
+            self.finish()?;
+            result
+        }
     }
     pub fn transform(&self, x: f32, y: f32, s: f32) {
         unsafe {
@@ -461,13 +478,27 @@ impl Canvas {
     }
 
     pub fn present(&self, hwnd: HWND, pos: POINT) -> Result<()> {
-        self.output.present(&self.surface, hwnd, pos, false)
+        self.output.present(&self.surface, hwnd, pos, false, None)
+    }
+
+    pub fn present_patch(&self, hwnd: HWND, pos: POINT, [x, y, w, h]: Box2) -> Result<()> {
+        let dirty = RECT {
+            left: (x * self.scale).floor().max(0.) as i32,
+            top: (y * self.scale).floor().max(0.) as i32,
+            right: ((x + w) * self.scale).ceil().min(self.width as f32) as i32,
+            bottom: ((y + h) * self.scale).ceil().min(self.height as f32) as i32,
+        };
+        if dirty.left >= dirty.right || dirty.top >= dirty.bottom {
+            return Ok(());
+        }
+        self.output
+            .present(&self.surface, hwnd, pos, false, Some(dirty))
     }
 
     // The host window owns hit-testing, while the actual settings pixels
     // are presented above its clipped backdrop as a separate child layer.
     pub fn present_mask(&self, hwnd: HWND, pos: POINT) -> Result<()> {
-        self.output.present(&self.surface, hwnd, pos, true)
+        self.output.present(&self.surface, hwnd, pos, true, None)
     }
 
     #[cfg(test)]
@@ -532,14 +563,32 @@ impl WindowBuffer {
             })
         }
     }
-    fn present(&self, surface: &IWICBitmap, hwnd: HWND, pos: POINT, mask: bool) -> Result<()> {
+    fn present(
+        &self,
+        surface: &IWICBitmap,
+        hwnd: HWND,
+        pos: POINT,
+        mask: bool,
+        dirty: Option<RECT>,
+    ) -> Result<()> {
         unsafe {
             let stride = self.size.cx as u32 * 4;
             // Both buffers are premultiplied BGRA, with no row padding.
             // CopyPixels finishes before the DIB is submitted to the window.
             let pixels =
                 std::slice::from_raw_parts_mut(self.bits, stride as usize * self.size.cy as usize);
-            surface.CopyPixels(null(), stride, pixels)?;
+            if let Some(area) = dirty {
+                let src = WICRect {
+                    X: area.left,
+                    Y: area.top,
+                    Width: area.right - area.left,
+                    Height: area.bottom - area.top,
+                };
+                let start = area.top as usize * stride as usize + area.left as usize * 4;
+                surface.CopyPixels(&src, stride, &mut pixels[start..])?;
+            } else {
+                surface.CopyPixels(null(), stride, pixels)?;
+            }
             if mask {
                 for pixel in pixels.as_chunks_mut::<4>().0 {
                     *pixel = [0, 0, 0, u8::from(pixel[3] != 0)];
@@ -551,17 +600,37 @@ impl WindowBuffer {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            UpdateLayeredWindow(
-                hwnd,
-                None,
-                Some(&pos),
-                Some(&self.size),
-                Some(self.dc),
-                Some(&POINT::default()),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            )?;
+            let origin = POINT::default();
+            let submitted = dirty.is_some_and(|area| {
+                UpdateLayeredWindowIndirect(
+                    hwnd,
+                    &UPDATELAYEREDWINDOWINFO {
+                        cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                        pptDst: &pos,
+                        psize: &self.size,
+                        hdcSrc: self.dc,
+                        pptSrc: &origin,
+                        pblend: &blend,
+                        dwFlags: ULW_ALPHA,
+                        prcDirty: &area,
+                        ..Default::default()
+                    },
+                )
+                .as_bool()
+            });
+            if !submitted {
+                UpdateLayeredWindow(
+                    hwnd,
+                    None,
+                    Some(&pos),
+                    Some(&self.size),
+                    Some(self.dc),
+                    Some(&origin),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )?;
+            }
             #[cfg(test)]
             if !mask {
                 FRAME_TIMES.with(|times| times.borrow_mut().push(std::time::Instant::now()));

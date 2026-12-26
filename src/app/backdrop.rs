@@ -1,13 +1,14 @@
-//! Windows composites the blurred desktop inside the rounded glass. The
-//! per-pixel foreground is a disabled child so all input stays on the parent.
-use super::{CARDS, HEIGHT, WIDTH, WINDOW_RADIUS};
+//! Only DWM samples the desktop. The same Direct2D material and compositor
+//! reflection sit above the rounded host brush on Windows 10 and 11.
+use super::{CARDS, HEADER, HEIGHT, WIDTH, WINDOW_RADIUS};
 use crate::canvas::Canvas;
+mod host;
+use host::Host;
 use windows::{
     core::{w, Interface, Result},
     System::DispatcherQueueController,
     Win32::{
         Foundation::{HWND, POINT},
-        Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH},
         System::{
             LibraryLoader::GetModuleHandleW,
             WinRT::{
@@ -60,19 +61,29 @@ pub(super) struct Backdrop {
 }
 
 impl Backdrop {
-    pub(super) fn prepare(&mut self, hwnd: HWND, scale: f32) -> bool {
-        if !preferred() {
+    pub(super) fn prepare(&mut self, hwnd: HWND, scale: f32, lite: bool) -> bool {
+        if lite || !preferred() {
             self.clear();
+            log_event!("GLASS opaque lite={lite}");
             return false;
         }
-        if self.glass.as_ref().is_some_and(|g| g.scale == scale) {
+        let animate = crate::motion::enabled();
+        if self.glass.as_ref().is_some_and(|g| {
+            g.scale == scale && g.light.is_some() == animate && g.content.is_some()
+        }) {
             return true;
         }
         self.clear();
-        // Windows 10 and systems without host backdrop support retain the
-        // opaque Direct2D material, never a rectangular full-window blur.
-        self.glass = Glass::new(hwnd, scale, &mut self.queue).ok();
-        self.glass.is_some()
+        let host = Host::new(hwnd);
+        if host.is_some() || animate {
+            match Glass::new(hwnd, scale, &mut self.queue, host, animate) {
+                Ok(scene) => self.glass = Some(scene),
+                Err(e) => log_event!("GLASS unavailable: {e}"),
+            }
+        }
+        let live = self.glass.as_ref().is_some_and(|g| g.content.is_some());
+        log_event!("GLASS live={live} scale={scale} animate={animate}");
+        live
     }
 
     pub(super) fn clear(&mut self) {
@@ -108,6 +119,13 @@ impl Backdrop {
         let _ = light.SetEllipseCenter(center);
     }
 
+    pub(super) fn foreground(&self, hwnd: HWND, pos: POINT) -> (HWND, POINT) {
+        match self.glass.as_ref().and_then(|g| g.content) {
+            Some(child) => (child, POINT::default()),
+            None => (hwnd, pos),
+        }
+    }
+
     pub(super) fn present(
         &self,
         hwnd: HWND,
@@ -123,10 +141,9 @@ impl Backdrop {
                 Z: 1.,
             })?;
             glass.visual.SetOpacity(opacity)?;
-            canvas.present(glass.content, POINT::default())
-        } else {
-            canvas.present(hwnd, pos)
         }
+        let (hwnd, pos) = self.foreground(hwnd, pos);
+        canvas.present(hwnd, pos)
     }
 }
 
@@ -142,7 +159,8 @@ impl Drop for Backdrop {
 struct Glass {
     target: DesktopWindowTarget,
     visual: SpriteVisual,
-    content: HWND,
+    content: Option<HWND>,
+    _host: Option<Host>,
     scale: f32,
     light: Option<CompositionRadialGradientBrush>,
     tracking: bool,
@@ -179,8 +197,11 @@ fn reflection(
     }
     let contours = comp.CreateShapeVisual()?;
     contours.SetSize(visual.Size()?)?;
-    for [x, y, w, h] in CARDS.into_iter().chain([[1., 1., WIDTH - 2., HEIGHT - 2.]]) {
-        let radius = if w > WIDTH * 0.75 { WINDOW_RADIUS } else { 20. } * scale;
+    for ([x, y, w, h], radius) in CARDS.into_iter().map(|b| (b, 20.)).chain([
+        (HEADER, 29.),
+        ([1., 1., WIDTH - 2., HEIGHT - 2.], WINDOW_RADIUS),
+    ]) {
+        let radius = radius * scale;
         let path = comp.CreateRoundedRectangleGeometry()?;
         path.SetSize(Vector2 {
             X: w * scale,
@@ -204,15 +225,14 @@ fn reflection(
 }
 
 impl Glass {
-    fn new(hwnd: HWND, scale: f32, queue: &mut Option<DispatcherQueueController>) -> Result<Self> {
+    fn new(
+        hwnd: HWND,
+        scale: f32,
+        queue: &mut Option<DispatcherQueueController>,
+        host: Option<Host>,
+        animate: bool,
+    ) -> Result<Self> {
         unsafe {
-            let enabled = 1i32;
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_HOSTBACKDROPBRUSH,
-                (&raw const enabled).cast(),
-                size_of_val(&enabled) as u32,
-            )?;
             if queue.is_none() {
                 *queue = Some(CreateDispatcherQueueController(DispatcherQueueOptions {
                     dwSize: size_of::<DispatcherQueueOptions>() as u32,
@@ -246,8 +266,10 @@ impl Glass {
                 Y: radius,
             })?;
             visual.SetClip(&comp.CreateGeometricClipWithGeometry(&shape)?)?;
-            visual.SetBrush(&comp.CreateHostBackdropBrush()?)?;
-            let light = if crate::motion::enabled() {
+            if host.is_some() {
+                visual.SetBrush(&comp.CreateHostBackdropBrush()?)?;
+            }
+            let light = if animate {
                 reflection(&comp, &visual, scale).ok()
             } else {
                 None
@@ -256,24 +278,29 @@ impl Glass {
             target.SetRoot(&visual)?;
             // The desktop target sits above normal HWND pixels but below
             // child windows. Keep the text out of the backdrop brush.
-            let content = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT,
-                super::CLASS,
-                None,
-                WS_CHILD | WS_DISABLED | WS_VISIBLE,
-                0,
-                0,
-                1,
-                1,
-                Some(hwnd),
-                None,
-                Some(GetModuleHandleW(None)?.into()),
-                None,
-            )?;
+            let content = if host.is_some() {
+                Some(CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                    super::CLASS,
+                    None,
+                    WS_CHILD | WS_DISABLED | WS_VISIBLE,
+                    0,
+                    0,
+                    1,
+                    1,
+                    Some(hwnd),
+                    None,
+                    Some(GetModuleHandleW(None)?.into()),
+                    None,
+                )?)
+            } else {
+                None
+            };
             Ok(Self {
                 target,
                 visual,
                 content,
+                _host: host,
                 scale,
                 light,
                 tracking: false,
@@ -284,8 +311,10 @@ impl Glass {
 
 impl Drop for Glass {
     fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyWindow(self.content);
+        if let Some(content) = self.content {
+            unsafe {
+                let _ = DestroyWindow(content);
+            }
         }
         let _ = self.target.Close();
     }

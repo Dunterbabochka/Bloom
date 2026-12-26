@@ -98,16 +98,39 @@ fn check_backdrop(app: &mut App) -> Result<()> {
         let x = (449. * scale) as i32;
         let y = (290. * scale) as i32;
         let before = sample(x, y);
+        // A transparent but unblurred window also changes when the paper
+        // changes. The black/white stripe contrast must disappear as well.
+        let stripe = (300. * scale) as i32;
+        let gap = (192. * scale) as i32;
+        let contrast = sample(stripe, gap).abs_diff(sample(stripe + 8, gap));
         let rim = (442. * scale) as i32;
         let edge = sample(rim, y);
         app.backdrop.pointer(app.hwnd, Some(POINT { x, y }));
         flush();
         let lit = sample(rim, y);
         eprintln!(
-            "Live glass: {}, red at rim {} -> {}",
+            "Live glass: {}, stripe contrast {contrast}, red at rim {} -> {}",
             app.settings.translucent, edge, lit
         );
         app.backdrop.pointer(app.hwnd, None);
+        let petal = ((CENTER.0 + 85.) * scale) as i32;
+        let center = (CENTER.1 * scale) as i32;
+        let flower = sample(petal, center);
+        app.settings.demo = 1;
+        app.draw_preview()?;
+        flush();
+        let status = sample(petal, center);
+        app.settings.demo = 0;
+        app.draw_preview()?;
+        flush();
+        eprintln!(
+            "Preview sample {flower} -> {status} -> {}",
+            sample(petal, center)
+        );
+        ensure!(
+            flower.abs_diff(status) > 20 && flower.abs_diff(sample(petal, center)) < 5,
+            "Preview patch did not reach the window: {flower} -> {status}"
+        );
         paper.begin();
         paper.panel(
             [0., 0., w as f32 + 64., h as f32 + 64.],
@@ -137,6 +160,7 @@ fn check_backdrop(app: &mut App) -> Result<()> {
             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
         )?;
         if app.settings.translucent {
+            ensure!(contrast < 15, "Unblurred stripes visible through Bloom");
             ensure!(
                 after > before + 12,
                 "Background too opaque or blur did not update"
@@ -144,6 +168,11 @@ fn check_backdrop(app: &mut App) -> Result<()> {
             if crate::motion::enabled() {
                 ensure!(lit > edge + 2, "No highlight at the edge");
             }
+        } else {
+            ensure!(
+                after.abs_diff(before) < 4,
+                "Opaque fallback leaked desktop colours"
+            );
         }
     }
     Ok(())
@@ -182,6 +211,9 @@ fn native_window_and_conversion() -> Result<()> {
         probe: None,
         overlay: None,
     };
+    if std::env::var_os("BLOOM_CHECK_GLASS").is_some() {
+        app.settings.prefs.effects = Effects::Full;
+    }
     if std::env::var_os("BLOOM_TIMINGS").is_some() {
         measure_frames(&mut app, &input)?;
     }
@@ -221,7 +253,48 @@ fn native_window_and_conversion() -> Result<()> {
     );
     let had_glass = app.settings.translucent;
     if std::env::var_os("BLOOM_CHECK_GLASS").is_some() {
+        if std::env::var_os("BLOOM_TEST_LEGACY").is_some() {
+            ensure!(had_glass, "Legacy test did not enable the host brush");
+        }
+        for theme in [Theme::Light, Theme::Dark] {
+            app.settings.prefs.theme = theme;
+            app.draw()?;
+            check_backdrop(&mut app)?;
+        }
+        app.settings.prefs.theme = Theme::System;
+        let effects = app.settings.prefs.effects;
+        app.settings.prefs.effects = Effects::Lite;
+        app.refresh_settings()?;
+        ensure!(!app.settings.translucent && !app.settings.wheel.animate);
         check_backdrop(&mut app)?;
+        app.hide(Destination::Tray)?;
+        ensure!(app.slide.is_none() && app.settings_canvas.is_none());
+        app.show()?;
+        ensure!(app.slide.is_none() && !app.settings.translucent);
+        app.settings.prefs.effects = effects;
+        app.refresh_settings()?;
+        ensure!(
+            had_glass == app.settings.translucent,
+            "Glass lost after lite mode"
+        );
+    }
+    if std::env::var_os("BLOOM_TIMINGS").is_some() {
+        for (name, draw) in [
+            ("whole", App::draw as fn(&mut App) -> Result<()>),
+            ("patch", App::draw_preview),
+        ] {
+            let mut times = Vec::new();
+            for _ in 0..40 {
+                let start = Instant::now();
+                draw(&mut app)?;
+                times.push(start.elapsed());
+            }
+            times.sort_unstable();
+            eprintln!(
+                "Preview {name}: median {:?}, p95 {:?}",
+                times[20], times[37]
+            );
+        }
     }
     app.hide(Destination::Tray)?;
     app.slide_tick(Instant::now() + Duration::from_millis(60))?;

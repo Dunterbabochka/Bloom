@@ -136,13 +136,37 @@ impl App {
         Ok(())
     }
 
-    fn transition(&mut self, source: Destination, dest: Destination) -> Result<()> {
-        log_event!("WINDOW {source:?} -> {dest:?}");
+    fn reset_preview(&mut self) {
         self.timer(PREVIEW, 0);
         self.demo_start = None;
         self.settings.demo_progress = 1.;
-        self.settings.wheel = crate::wheel::Wheel::new(crate::convert::Format::Jpg);
-        if !motion::windows_enabled() || source == dest && self.slide.is_none() {
+        self.settings.reset_wheel();
+    }
+
+    pub(super) fn refresh_settings(&mut self) -> Result<()> {
+        if !unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() } {
+            return Ok(());
+        }
+        // A hidden window releases its scene anyway. Settle an opening
+        // before switching surfaces so the old frame can't overwrite them.
+        if let Some(slide) = &self.slide {
+            if slide.destination != Destination::Visible {
+                return Ok(());
+            }
+            self.finish_slide(Destination::Visible);
+        }
+        self.reset_preview();
+        self.settings_canvas = None;
+        self.draw()
+    }
+
+    fn transition(&mut self, source: Destination, dest: Destination) -> Result<()> {
+        log_event!("WINDOW {source:?} -> {dest:?}");
+        self.reset_preview();
+        if self.settings.prefs.effects.lite()
+            || !motion::windows_enabled()
+            || source == dest && self.slide.is_none()
+        {
             self.finish_slide(dest);
             if dest == Destination::Visible {
                 self.draw()?;
